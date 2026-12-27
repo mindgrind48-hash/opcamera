@@ -148,9 +148,11 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     /// Hardware preview layer (bound directly to `RotationCoordinator` for 0%-GPU-heat stock preview!).
     public weak var attachedPreviewLayer: AVCaptureVideoPreviewLayer? {
         didSet {
-            sessionQueue.async { [weak self] in
+            // RotationCoordinator and preview-layer connections are UI-facing objects. Install
+            // and own their observers on the main actor; session/device mutations stay on sessionQueue.
+            Task { @MainActor [weak self] in
                 guard let self, let device = self.currentDevice else { return }
-                self.configureRotationCoordinatorLocked(for: device, position: device.position)
+                self.configureRotationCoordinatorOnMainActor(for: device, position: device.position)
             }
         }
     }
@@ -562,7 +564,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
         // Dynamic rotation via AVCaptureDevice.RotationCoordinator (fixes iPhone 17 Pro Max
         // square Center Stage front camera where portrait horizon angle is 0°, NOT 90°!).
-        configureRotationCoordinatorLocked(for: device, position: position)
+        Task { @MainActor [weak self] in
+            self?.configureRotationCoordinatorOnMainActor(for: device, position: position)
+        }
 
         // Ensure zoom always resets to full uncropped FOV on camera switch (no stuck zoom crop!)
         do {
@@ -643,7 +647,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         }
     }
 
-    private func configureRotationCoordinatorLocked(for device: AVCaptureDevice, position: AVCaptureDevice.Position) {
+    @MainActor private func configureRotationCoordinatorOnMainActor(for device: AVCaptureDevice, position: AVCaptureDevice.Position) {
         rotationObserver?.invalidate()
         rotationObserver = nil
         previewRotationObserver?.invalidate()
