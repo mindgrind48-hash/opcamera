@@ -1276,7 +1276,7 @@ public final class AppState: ObservableObject {
                 return "Saved Styles 3 HEIC to Photos (\(result.textureSummary))"
             } else {
                 AGHaptics.warning()
-                return "Saved Styles 3 HEIC to igcam vault; Photos export failed (check permission)."
+                return "Saved Styles 3 HEIC to OPcamera vault; Photos export failed (check permission)."
             }
         } catch {
             AGHaptics.error()
