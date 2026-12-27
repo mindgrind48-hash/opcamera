@@ -161,6 +161,9 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
                 let mattes = photoOutput.enabledSemanticSegmentationMatteTypes
                 if !mattes.isEmpty {
                     settings.enabledSemanticSegmentationMatteTypes = mattes
+                    // Preserve camera-generated semantic mattes in the HEIF so the Apple
+                    // Photos Soft Skin / Styles 3 path can use the real capture mattes.
+                    settings.embedsSemanticSegmentationMattesInPhoto = embedSemanticMattes
                 }
             }
         }
