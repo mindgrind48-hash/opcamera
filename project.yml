@@ -1,4 +1,4 @@
-name: igcam
+name: OPcamera
 options:
   bundleIdPrefix: com.mindgrind
   deploymentTarget:
@@ -22,7 +22,7 @@ settings:
     SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
 
 targets:
-  igcam:
+  OPcamera:
     type: application
     platform: iOS
     sources:
@@ -41,8 +41,8 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_NAME: igcam
-        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam
+        PRODUCT_NAME: OPcamera
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera
         INFOPLIST_FILE: AGiPhoneCamera/App/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -55,8 +55,8 @@ targets:
     info:
       path: AGiPhoneCamera/App/Info.plist
       properties:
-        CFBundleDisplayName: "igcam"
-        CFBundleName: "igcam"
+        CFBundleDisplayName: "OPcamera"
+        CFBundleName: "OPcamera"
         CFBundleShortVersionString: "1.2.0"
         CFBundleVersion: "4"
         UILaunchStoryboardName: LaunchScreen
@@ -64,11 +64,11 @@ targets:
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: true
         UIUserInterfaceStyle: Dark
-        NSCameraUsageDescription: "igcam uses the camera for live photography, RAW/ProRAW capture, GCam HDR+, Night Sight, Astrophotography, Face Retouching, Portrait depth, Action Pan, and video recording. All processing runs locally on-device."
-        NSMicrophoneUsageDescription: "igcam uses the microphone to record synchronized audio during video capture."
-        NSPhotoLibraryUsageDescription: "igcam accesses your photo library to browse, inspect metadata, non-destructively edit photographs, and optionally unlock iOS 27 Styles 3 editing."
-        NSPhotoLibraryAddUsageDescription: "igcam saves your captured photographs, RAW files, Live Photos, videos, and edited exports to your photo library."
-        NSMotionUsageDescription: "igcam uses gyroscope and motion sensors for the horizon level, tripod stability detection in Astrophotography, and stabilization guidance."
+        NSCameraUsageDescription: "OPcamera uses the camera for live photography, RAW/ProRAW capture, GCam HDR+, Night Sight, Astrophotography, Face Retouching, Portrait depth, Action Pan, and video recording. All processing runs locally on-device."
+        NSMicrophoneUsageDescription: "OPcamera uses the microphone to record synchronized audio during video capture."
+        NSPhotoLibraryUsageDescription: "OPcamera accesses your photo library to browse, inspect metadata, non-destructively edit photographs, and optionally unlock iOS 27 Styles 3 editing."
+        NSPhotoLibraryAddUsageDescription: "OPcamera saves your captured photographs, RAW files, Live Photos, videos, and edited exports to your photo library."
+        NSMotionUsageDescription: "OPcamera uses gyroscope and motion sensors for the horizon level, tripod stability detection in Astrophotography, and stabilization guidance."
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -107,7 +107,7 @@ targets:
             LSItemContentTypes:
               - com.mindgrind.igcam.preset
 
-  igcamTests:
+  OPcameraTests:
     type: bundle.unit-test
     platform: iOS
     sources:
@@ -115,25 +115,25 @@ targets:
         excludes:
           - "**/*.md"
     dependencies:
-      - target: igcam
+      - target: OPcamera
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera.tests
         GENERATE_INFOPLIST_FILE: YES
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/igcam.app/igcam"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OPcamera.app/OPcamera"
         BUNDLE_LOADER: "$(TEST_HOST)"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
 
 schemes:
-  igcam:
+  OPcamera:
     build:
       targets:
-        igcam: all
-        igcamTests: [test]
+        OPcamera: all
+        OPcameraTests: [test]
     test:
       gatherCoverageData: false
       targets:
-        - igcamTests
+        - OPcameraTests
     archive:
       config: Release
