@@ -12,7 +12,7 @@ public struct AGStylesDrawer: View {
     public var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text("IG STYLES")
+                Text("OP STYLES")
                     .font(AGTheme.readoutFont(size: 12, weight: .bold))
                     .foregroundStyle(AGTheme.amber)
                     .tracking(1.2)
