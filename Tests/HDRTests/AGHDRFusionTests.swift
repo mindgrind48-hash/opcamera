@@ -20,6 +20,42 @@ final class AGHDRFusionTests: XCTestCase {
         )
     }
 
+    func testPhotonHDRExposureCompensationUsesMeasuredShutterAndISO() {
+        // The frame was captured one stop darker than the reference (half the exposure product),
+        // so normalization must raise it by +1 EV.
+        XCTAssertEqual(
+            AGPhotonHDRFusionEngine.exposureCompensationEV(
+                frameExposureTimeSeconds: 1.0 / 100.0,
+                frameISO: 100,
+                referenceExposureTimeSeconds: 1.0 / 50.0,
+                referenceISO: 100
+            ),
+            1.0,
+            accuracy: 0.0001
+        )
+
+        // The frame was captured one stop brighter, so normalization must lower it by -1 EV.
+        XCTAssertEqual(
+            AGPhotonHDRFusionEngine.exposureCompensationEV(
+                frameExposureTimeSeconds: 1.0 / 25.0,
+                frameISO: 100,
+                referenceExposureTimeSeconds: 1.0 / 50.0,
+                referenceISO: 100
+            ),
+            -1.0,
+            accuracy: 0.0001
+        )
+
+        XCTAssertNil(
+            AGPhotonHDRFusionEngine.exposureCompensationEV(
+                frameExposureTimeSeconds: 0,
+                frameISO: 100,
+                referenceExposureTimeSeconds: 1.0 / 50.0,
+                referenceISO: 100
+            )
+        )
+    }
+
     func testHDRStrategyPreservesLegacySmartHDRSelection() {
         var config = AGRenderConfiguration()
         config.processingMode = .smartHDR

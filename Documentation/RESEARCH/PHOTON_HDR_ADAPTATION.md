@@ -10,8 +10,8 @@ The optional **Photon HDR (RAW)** strategy uses:
 
 1. AVFoundation three-frame bracket capture requesting Bayer RAW, capped to 12MP to bound peak memory on iPhone.
 2. Core Image CIRAWFilter development with conservative sharpening and denoising.
-3. Per-frame exposure normalization using the recorded exposure-target-bias delta (reference EV minus frame EV).
-4. Reference-frame selection based on the capture nearest 0 EV.
+3. Per-frame exposure normalization using actual EXIF shutter-time × ISO where available, with recorded exposure-target-bias as a fallback.
+4. Reference-frame selection based on the capture nearest 0 EV, moved into the centre slot expected by the reference-based fusion engine.
 5. OPcamera's existing Vision translational registration and 16-bit half-float Metal exposure/ghost fusion.
 6. Existing natural tone mapping and HEIF output. The centre DNG is retained as the original RAW resource.
 

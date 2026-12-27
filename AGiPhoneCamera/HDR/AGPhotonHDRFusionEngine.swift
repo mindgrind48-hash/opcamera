@@ -1,5 +1,6 @@
 import Foundation
 import CoreImage
+import ImageIO
 
 /// Clean-room iOS RAW-burst HDR implementation informed by public computational-photography
 /// architecture research. This file does not contain or port PhotonCamera GPL source code.
@@ -34,6 +35,34 @@ public final class AGPhotonHDRFusionEngine: @unchecked Sendable {
         )
     }
 
+    /// Exposure time × ISO gives a better measure of the actual exposure delivered by the
+    /// camera than the requested target bias alone. The result maps one capture onto another.
+    public static func exposureCompensationEV(
+        frameExposureTimeSeconds: Double,
+        frameISO: Double,
+        referenceExposureTimeSeconds: Double,
+        referenceISO: Double
+    ) -> Double? {
+        let frameProduct = frameExposureTimeSeconds * frameISO
+        let referenceProduct = referenceExposureTimeSeconds * referenceISO
+        guard frameProduct.isFinite, referenceProduct.isFinite,
+              frameProduct > 0, referenceProduct > 0 else {
+            return nil
+        }
+        return AGMath.clamp(log2(referenceProduct / frameProduct), min: -4.0, max: 4.0)
+    }
+
+    private static func exposureParameters(from frame: AGCapturedFrameData) -> (shutter: Double, iso: Double)? {
+        guard let exif = frame.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
+              let shutter = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue,
+              let isoValues = exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber],
+              let iso = isoValues.first?.doubleValue,
+              shutter.isFinite, iso.isFinite, shutter > 0, iso > 0 else {
+            return nil
+        }
+        return (shutter, iso)
+    }
+
     /// Develops and fuses a RAW bracket. Returns nil if any frame lacks Bayer RAW data
     /// or RAW development fails, allowing the caller to select an explicitly labelled fallback.
     public func fuseRAWBracket(
@@ -58,7 +87,7 @@ public final class AGPhotonHDRFusionEngine: @unchecked Sendable {
             frames[$0].exposureBiasUsed < frames[$1].exposureBiasUsed
         }
         orderedIndices.removeAll { $0 == referenceIndex }
-        orderedIndices.insert(referenceIndex, at: orderedIndices.count / 2)
+        orderedIndices.insert(referenceIndex, at: frames.count / 2)
 
         var developedFrames: [CIImage] = []
         developedFrames.reserveCapacity(orderedIndices.count)
@@ -76,10 +105,24 @@ public final class AGPhotonHDRFusionEngine: @unchecked Sendable {
                 return nil
             }
 
-            let compensationEV = Self.exposureCompensationEV(
-                frameExposureBias: frames[index].exposureBiasUsed,
-                referenceExposureBias: referenceBias
-            )
+            let compensationEV: Double
+            if let frameExposure = Self.exposureParameters(from: frames[index]),
+               let referenceExposure = Self.exposureParameters(from: frames[referenceIndex]),
+               let measuredEV = Self.exposureCompensationEV(
+                    frameExposureTimeSeconds: frameExposure.shutter,
+                    frameISO: frameExposure.iso,
+                    referenceExposureTimeSeconds: referenceExposure.shutter,
+                    referenceISO: referenceExposure.iso
+               ) {
+                compensationEV = measuredEV
+            } else {
+                // Some capture paths omit EXIF exposure metadata. Use the recorded bracket
+                // target-bias delta as a safe, deterministic fallback.
+                compensationEV = Self.exposureCompensationEV(
+                    frameExposureBias: frames[index].exposureBiasUsed,
+                    referenceExposureBias: referenceBias
+                )
+            }
             developedFrames.append(Self.normalizedToReferenceExposure(developed, compensationEV: compensationEV))
         }
 
