@@ -163,7 +163,7 @@ public struct AGSettingsView: View {
                     LabeledContent("Tripod Stability", value: "\(Int((appState.motion.stabilityScore * 100).rounded()))%")
                 }
 
-                Section("About igcam") {
+                Section("About OPcamera") {
                     let shortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
                     let buildNum = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
                     LabeledContent("Version", value: "\(shortVer) (Build \(buildNum))")
