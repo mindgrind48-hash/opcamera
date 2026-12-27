@@ -13,7 +13,21 @@ static inline float agHash21(float2 p) {
     return fract(p.x * p.y);
 }
 
-static inline float agSkinProbability(float3 rgb) {
+// AGMetalRenderer's CIContext stores pixels in extended-linear Display P3.
+static inline float3 agLinearDisplayP3ToSRGB(float3 linearP3) {
+    float3 linearSRGB = float3(
+        1.224745266f * linearP3.r - 0.224904365f * linearP3.g,
+       -0.042057996f * linearP3.r + 1.042081006f * linearP3.g - 0.000079000f * linearP3.b,
+       -0.019642282f * linearP3.r - 0.078654917f * linearP3.g + 1.098537199f * linearP3.b
+    );
+    linearSRGB = max(linearSRGB, float3(0.0f));
+    float3 low = linearSRGB * 12.92f;
+    float3 high = 1.055f * pow(linearSRGB, float3(1.0f / 2.4f)) - 0.055f;
+    return clamp(select(high, low, linearSRGB <= float3(0.0031308f)), 0.0f, 1.0f);
+}
+
+static inline float agSkinProbability(float3 linearP3) {
+    float3 rgb = agLinearDisplayP3ToSRGB(linearP3);
     float r = clamp(rgb.r, 0.0f, 1.0f) * 255.0f;
     float g = clamp(rgb.g, 0.0f, 1.0f) * 255.0f;
     float b = clamp(rgb.b, 0.0f, 1.0f) * 255.0f;
@@ -149,7 +163,9 @@ kernel void agBilateralSkinSmooth(
     if (gid.x >= w || gid.y >= h) return;
 
     float4 center = inTex.read(gid);
-    float maskVal = maskTex.read(gid).r;
+    // The final Core Image composite applies the feathered mask once. Use its
+    // support here as a binary gate to avoid squaring soft mask alpha.
+    float maskVal = step(0.02f, maskTex.read(gid).r);
     float skinWeight = maskVal * agSkinProbability(center.rgb);
     if (skinWeight < 0.02f || (p.smoothStrength < 0.005f && p.rednessCorrection < 0.005f && abs(p.warmth) < 0.005f)) {
         outTex.write(center, gid);

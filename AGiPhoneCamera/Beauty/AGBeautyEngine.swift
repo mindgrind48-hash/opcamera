@@ -7,8 +7,11 @@ import CoreImage
 public final class AGBeautyEngine: @unchecked Sendable {
     private let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private let textureEngine = AGTextureEngine()
+    private let renderer: AGMetalRenderer?
 
-    public init() {}
+    public init(renderer: AGMetalRenderer? = nil) {
+        self.renderer = renderer
+    }
 
     public func apply(
         _ input: CIImage,
@@ -27,7 +30,7 @@ public final class AGBeautyEngine: @unchecked Sendable {
         } else if isLivePreview {
             return input
         } else {
-            guard let chromaMask = AGSkinSegmentationEngine.buildChromaSkinProbabilityMask(from: input) else {
+            guard let chromaMask = AGSkinSegmentationEngine.buildChromaSkinProbabilityMask(from: input, renderer: renderer) else {
                 return input
             }
             mask = chromaMask.cropped(to: extent)
@@ -37,13 +40,28 @@ public final class AGBeautyEngine: @unchecked Sendable {
         let smoothAmt = AGMath.clamp(settings.skinSmoothing * 0.72 + settings.blemishSoftening * 0.45, min: 0.0, max: 1.0)
         var treated = input
         if smoothAmt > 0.005 {
-            treated = frequencySeparationSmooth(
-                input,
-                extent: extent,
-                smoothAmount: smoothAmt,
-                textureRetention: settings.skinTexture,
-                detailRestoration: settings.detailRestoration
+            let keepHigh = AGMath.clamp(
+                settings.skinTexture * 0.65 + settings.detailRestoration * 0.35,
+                min: 0.0,
+                max: 0.95
             )
+            if let gpuResult = renderer?.applySkinSmoothingGPU(
+                input,
+                skinMask: mask,
+                smoothStrength: Float(smoothAmt),
+                textureRetention: Float(keepHigh)
+            ) {
+                treated = gpuResult
+            } else {
+                // Core Image remains a safe fallback when Metal is unavailable.
+                treated = frequencySeparationSmooth(
+                    input,
+                    extent: extent,
+                    smoothAmount: smoothAmt,
+                    textureRetention: settings.skinTexture,
+                    detailRestoration: settings.detailRestoration
+                )
+            }
         }
 
         // 2. Gentle redness correction (reduces localized excess R-G inside skin only)

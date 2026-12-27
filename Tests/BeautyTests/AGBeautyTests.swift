@@ -4,7 +4,7 @@ import CoreImage
 
 final class AGBeautyTests: XCTestCase {
     private let renderer = AGMetalRenderer()
-    private let beauty = AGBeautyEngine()
+    private lazy var beauty = AGBeautyEngine(renderer: renderer)
 
     func testSkinToneProbabilityAcceptsDiverseSkinAndRejectsBlueSky() {
         let lightSkin = AGMath.skinToneProbability(r: 0.88, g: 0.72, b: 0.62)

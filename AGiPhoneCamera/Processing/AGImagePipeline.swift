@@ -6,13 +6,17 @@ import CoreImage
 public final class AGImagePipeline: @unchecked Sendable {
     public let naturalEngine = AGNaturalProcessingEngine()
     public let stylesEngine = AGPhotographicStylesEngine()
-    public let beautyEngine = AGBeautyEngine()
+    public let beautyEngine: AGBeautyEngine
     public let lutEngine: AGLUTEngine
     public let portraitEngine = AGPortraitEngine()
     public let skinEngine = AGSkinSegmentationEngine()
 
-    public init(lutEngine: AGLUTEngine = AGLUTEngine()) {
+    public init(
+        lutEngine: AGLUTEngine = AGLUTEngine(),
+        renderer: AGMetalRenderer? = nil
+    ) {
         self.lutEngine = lutEngine
+        self.beautyEngine = AGBeautyEngine(renderer: renderer)
     }
 
     public func process(

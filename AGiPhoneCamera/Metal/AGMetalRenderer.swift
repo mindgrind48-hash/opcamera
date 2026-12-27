@@ -208,6 +208,119 @@ public final class AGMetalRenderer: @unchecked Sendable {
         return tex
     }
 
+    /// Applies the clean-room bilateral skin kernel on the shared Metal queue.
+    /// The caller applies the feathered face/skin mask once at the final composite.
+    public func applySkinSmoothingGPU(
+        _ image: CIImage,
+        skinMask: CIImage,
+        smoothStrength: Float,
+        textureRetention: Float
+    ) -> CIImage? {
+        guard smoothStrength > 0.005,
+              let device,
+              let queue = commandQueue,
+              let pipeline = skinPipeline else {
+            return nil
+        }
+
+        let bounds = image.extent.integral
+        let width = Int(bounds.width)
+        let height = Int(bounds.height)
+        let maskBounds = skinMask.extent.integral
+        guard width > 0, height > 0,
+              bounds.width.isFinite, bounds.height.isFinite,
+              maskBounds.width > 0, maskBounds.height > 0 else {
+            return nil
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        descriptor.storageMode = .shared
+
+        guard let inputTexture = device.makeTexture(descriptor: descriptor),
+              let maskTexture = device.makeTexture(descriptor: descriptor),
+              let outputTexture = device.makeTexture(descriptor: descriptor),
+              let commandBuffer = queue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let textureBounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let imageOffset = CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY)
+        let shiftedImage = image.transformed(by: imageOffset)
+
+        // Map the mask extent to the exact image rectangle before rendering it.
+        let maskScaleX = bounds.width / maskBounds.width
+        let maskScaleY = bounds.height / maskBounds.height
+        let maskToImage = CGAffineTransform(
+            a: maskScaleX,
+            b: 0,
+            c: 0,
+            d: maskScaleY,
+            tx: bounds.minX - maskBounds.minX * maskScaleX,
+            ty: bounds.minY - maskBounds.minY * maskScaleY
+        )
+        let shiftedMask = skinMask
+            .transformed(by: maskToImage)
+            .transformed(by: imageOffset)
+            .cropped(to: textureBounds)
+
+        ciContext.render(
+            shiftedImage,
+            to: inputTexture,
+            commandBuffer: commandBuffer,
+            bounds: textureBounds,
+            colorSpace: workingColourSpace
+        )
+        ciContext.render(
+            shiftedMask,
+            to: maskTexture,
+            commandBuffer: commandBuffer,
+            bounds: textureBounds,
+            colorSpace: workingColourSpace
+        )
+
+        struct SkinParams {
+            var smoothStrength: Float
+            var textureRetention: Float
+            var rednessCorrection: Float
+            var warmth: Float
+        }
+        var params = SkinParams(
+            smoothStrength: min(max(smoothStrength, 0.0), 1.0),
+            textureRetention: min(max(textureRetention, 0.0), 1.0),
+            rednessCorrection: 0.0,
+            warmth: 0.0
+        )
+
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(inputTexture, index: 0)
+        encoder.setTexture(maskTexture, index: 1)
+        encoder.setTexture(outputTexture, index: 2)
+        encoder.setBytes(&params, length: MemoryLayout<SkinParams>.stride, index: 0)
+        dispatch(encoder: encoder, pipeline: pipeline, width: width, height: height)
+        encoder.endEncoding()
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.status == .completed,
+              let result = CIImage(mtlTexture: outputTexture, options: [.colorSpace: workingColourSpace]) else {
+            if let error = commandBuffer.error {
+                AGLogger.metal.warning("GPU skin smoothing fell back to Core Image: \(error.localizedDescription)")
+            }
+            return nil
+        }
+
+        return result
+            .transformed(by: CGAffineTransform(translationX: bounds.minX, y: bounds.minY))
+            .cropped(to: bounds)
+    }
+
     /// GPU Metal 16-bit half-float HDR+ multi-frame merge with ghost rejection.
     /// Returns `nil` when Metal compute pipelines are unavailable (e.g., headless fallback).
     public func fuseFramesGPU(

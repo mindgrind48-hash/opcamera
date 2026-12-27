@@ -108,7 +108,7 @@ public final class AppState: ObservableObject {
     public init() {
         let lut = self.lutEngine
         let rend = self.renderer
-        self.pipeline = AGImagePipeline(lutEngine: lut)
+        self.pipeline = AGImagePipeline(lutEngine: lut, renderer: rend)
         self.hdrEngine = AGHDRFusionEngine(renderer: rend)
         self.longExposureEngine = AGLongExposureEngine(renderer: rend)
         self.panoramaEngine = AGPanoramaEngine(renderer: rend)
