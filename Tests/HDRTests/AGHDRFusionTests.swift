@@ -1,5 +1,5 @@
 import XCTest
-@testable import igcam
+@testable import OPcamera
 
 final class AGHDRFusionTests: XCTestCase {
     func testMultiFrameFusionRecoversHighlightsAndShadowsSimultaneously() {
