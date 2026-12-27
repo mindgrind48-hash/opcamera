@@ -113,6 +113,10 @@ public final class IGStyles3Bridge: @unchecked Sendable {
             throw AGCaptureError.encodingFailed
         }
         var props = metadata
+        props[kCGImagePropertyOrientation as String] = 1
+        var tiffProperties = (props[kCGImagePropertyTIFFDictionary as String] as? [String: Any]) ?? [:]
+        tiffProperties[kCGImagePropertyTIFFOrientation as String] = 1
+        props[kCGImagePropertyTIFFDictionary as String] = tiffProperties
         props[kCGImageDestinationLossyCompressionQuality as String] = 0.94
         props[kCGImageDestinationEmbedThumbnail as String] = true
         props[kCGImageDestinationOptimizeColorForSharing as String] = true
