@@ -170,7 +170,7 @@ public struct AGEditorView: View {
                 }
             }
             .background(AGTheme.obsidian)
-            .navigationTitle("igcam Editor")
+            .navigationTitle("OPcamera Editor")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Close") { dismiss() } }
@@ -472,7 +472,7 @@ public struct AGEditorView: View {
                             AGHaptics.success()
                         }
                     } else {
-                        setStatus("Saved \(format.rawValue) to igcam vault; Photos export failed (check Photos permission).", kind: .warning)
+                        setStatus("Saved \(format.rawValue) to OPcamera vault; Photos export failed (check Photos permission).", kind: .warning)
                         AGHaptics.warning()
                     }
                 } catch {
