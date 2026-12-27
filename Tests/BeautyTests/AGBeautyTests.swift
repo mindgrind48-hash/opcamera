@@ -62,6 +62,13 @@ final class AGBeautyTests: XCTestCase {
         let rightVariance = variance(outBuf.bytes, w: w, xRange: 40..<60, yRange: 10..<54)
 
         XCTAssertLessThan(leftVariance, rightVariance * 0.5, "Masked skin region must be smoothed while protected region stays crisp")
+
+        // The exact same masked smoothing must also execute in the live-preview path.
+        let liveOut = beauty.apply(input, settings: settings, skinMask: maskCI, isLivePreview: true)
+        let liveBuf = try XCTUnwrap(renderer.renderToRGBA8(liveOut))
+        let liveLeftVariance = variance(liveBuf.bytes, w: w, xRange: 4..<24, yRange: 10..<54)
+        let liveRightVariance = variance(liveBuf.bytes, w: w, xRange: 40..<60, yRange: 10..<54)
+        XCTAssertLessThan(liveLeftVariance, liveRightVariance * 0.5, "Live preview must apply skin smoothing inside the mask")
     }
 
     func testDisabledBeautyLeavesPixelsUnchanged() throws {
