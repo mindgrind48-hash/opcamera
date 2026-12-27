@@ -165,7 +165,7 @@ public final class AGSettingsStore: ObservableObject {
                 applyEffectsToVideo = p.applyEffectsToVideo ?? false
                 intervalometerSeconds = p.intervalometerSeconds ?? 3.0
                 intervalometerCount = p.intervalometerCount ?? 5
-                controlPanelPlacement = .top
+                controlPanelPlacement = p.controlPanelPlacement ?? .top
                 recordToExternalStorage = p.recordToExternalStorage ?? false
                 externalStoragePath = p.externalStoragePath
                 externalStorageBookmark = p.externalStorageBookmark
