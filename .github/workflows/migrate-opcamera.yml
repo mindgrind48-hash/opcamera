@@ -73,6 +73,9 @@ jobs:
               ("- target: igcam\n", "- target: OPcamera\n"),
               ("        igcamTests: [test]", "        OPcameraTests: [test]"),
               ("        - igcamTests", "        - OPcameraTests"),
+              ("        igcam: all", "        OPcamera: all"),
+              ("igcam accesses", "OPcamera accesses"),
+              ("igcam saves", "OPcamera saves"),
           ]
           for old, new in replacements:
               if old not in project:
