@@ -1,0 +1,67 @@
+import XCTest
+@testable import OPcamera
+
+final class AGHDRFusionTests: XCTestCase {
+    func testMultiFrameFusionRecoversHighlightsAndShadowsSimultaneously() {
+        let w = 16, h = 16
+        let count = w * h
+        // Left half = dark shadow region, Right half = bright sky region
+        // Frame 0 (underexposed -2EV): shadow crushed (5), sky well-exposed (135)
+        // Frame 1 (mid 0EV): shadow dim (40), sky blown (252)
+        // Frame 2 (overexposed +2EV): shadow well-exposed (125), sky clipped (255)
+        var f0 = [UInt8](repeating: 255, count: count * 4)
+        var f1 = [UInt8](repeating: 255, count: count * 4)
+        var f2 = [UInt8](repeating: 255, count: count * 4)
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let off = (y * w + x) * 4
+                let isRight = x >= w / 2
+                let v0: UInt8 = isRight ? 135 : 5
+                let v1: UInt8 = isRight ? 252 : 40
+                let v2: UInt8 = isRight ? 255 : 125
+                for c in 0..<3 { f0[off + c] = v0; f1[off + c] = v1; f2[off + c] = v2 }
+            }
+        }
+
+        var opts = AGHDRFusionOptions(level: .medium)
+        opts.enableGhostRejection = false
+        let result = AGHDRFusionEngine.fuseRGBA8Buffers([f0, f1, f2], referenceIndex: 1, width: w, height: h, options: opts)
+
+        let shadowOut = Int(result.bytes[(8 * w + 2) * 4])
+        let skyOut = Int(result.bytes[(8 * w + 13) * 4])
+
+        XCTAssertGreaterThan(shadowOut, 75, "Fused image should pull well-exposed shadow detail from +2EV frame")
+        XCTAssertLessThan(skyOut, 210, "Fused image should pull unclipped sky detail from -2EV frame")
+    }
+
+    func testGhostRejectionReducesMovingOutlierInfluence() {
+        let w = 16, h = 16
+        let count = w * h
+        // Static mid-grey scene (128), with a localized moving bright ghost object (250) in frame 2 only
+        let f0 = makeSolid(count: count, val: 120)
+        let f1 = makeSolid(count: count, val: 128)
+        var f2 = makeSolid(count: count, val: 128)
+        for y in 2..<6 {
+            for x in 2..<6 {
+                let off = (y * w + x) * 4
+                f2[off] = 250; f2[off + 1] = 250; f2[off + 2] = 250
+            }
+        }
+        var opts = AGHDRFusionOptions(level: .medium)
+        opts.enableGhostRejection = true
+        let withGhost = AGHDRFusionEngine.fuseRGBA8Buffers([f0, f1, f2], referenceIndex: 1, width: w, height: h, options: opts)
+        XCTAssertGreaterThan(withGhost.ghostRatio, 0.0, "Localized moving ghost must be detected")
+        let ghostPx = Int(withGhost.bytes[(3 * w + 3) * 4])
+        XCTAssertLessThan(ghostPx, 150, "Rejected ghost pixel should remain near static reference luminance")
+    }
+
+    private func makeSolid(count: Int, val: UInt8) -> [UInt8] {
+        var bytes = [UInt8](repeating: 255, count: count * 4)
+        for i in 0..<count {
+            let off = i * 4
+            bytes[off] = val; bytes[off + 1] = val; bytes[off + 2] = val
+        }
+        return bytes
+    }
+}
