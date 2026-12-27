@@ -1,11 +1,8 @@
 name: Bootstrap OPcamera from pinned IGCam source
 
 on:
-  push:
-    branches:
-      - release/opcamera-full-port-audit
-    paths:
-      - .github/workflows/migrate-opcamera.yml
+  # Manual maintenance workflow only. The app build/IPA workflow runs independently.
+  workflow_dispatch:
 
 permissions:
   contents: write
