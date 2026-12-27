@@ -78,14 +78,15 @@ public struct AGEditorView: View {
                             } else {
                                 Image(systemName: "sparkles")
                             }
-                            Text("Unlock Styles 3 (Photos)")
+                            Text(item.isLivePhoto ? "Styles 3: Still Photos Only" : "Unlock Styles 3 (Photos)")
                                 .font(.system(size: 11, weight: .bold))
                         }
                         .foregroundStyle(.black)
                         .padding(.horizontal, 11).padding(.vertical, 6)
                         .background(AGTheme.amber, in: Capsule())
                     }
-                    .disabled(isUnlockingStyles3)
+                    .disabled(isUnlockingStyles3 || item.isLivePhoto)
+                    .opacity(item.isLivePhoto ? 0.55 : 1.0)
 
                     Spacer()
 
