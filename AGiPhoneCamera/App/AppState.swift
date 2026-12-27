@@ -599,9 +599,12 @@ public final class AppState: ObservableObject {
             // Restore full-resolution still-photo format when exiting Video mode!
             camera.restoreStillPhotoFormat()
         }
+        // Portrait is a native AVFoundation still-capture mode. Do not enable the
+        // software blur flag; it forces a different preview crop and imitates Apple's effect.
+        settings.renderConfig.portrait.isEnabled = false
         switch mode {
         case .portrait:
-            settings.renderConfig.portrait.isEnabled = true
+            break
         case .nightSight:
             settings.renderConfig.processingMode = .smartHDR
             settings.renderConfig.hdrLevel = .strong
