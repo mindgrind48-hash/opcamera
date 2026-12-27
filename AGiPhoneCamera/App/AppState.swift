@@ -13,6 +13,7 @@ public final class AppState: ObservableObject {
     public let lutEngine = AGLUTEngine()
     public let rawEngine = AGRAWEngine()
     public let hdrEngine: AGHDRFusionEngine
+    public let photonHDREngine: AGPhotonHDRFusionEngine
     public let longExposureEngine: AGLongExposureEngine
     public let panoramaEngine: AGPanoramaEngine
     public let videoEngine = AGVideoEngine()
@@ -110,6 +111,7 @@ public final class AppState: ObservableObject {
         let rend = self.renderer
         self.pipeline = AGImagePipeline(lutEngine: lut, renderer: rend)
         self.hdrEngine = AGHDRFusionEngine(renderer: rend)
+        self.photonHDREngine = AGPhotonHDRFusionEngine(renderer: rend)
         self.longExposureEngine = AGLongExposureEngine(renderer: rend)
         self.panoramaEngine = AGPanoramaEngine(renderer: rend)
         self.actionPanEngine = IGActionPanEngine(renderer: rend)
@@ -722,16 +724,64 @@ public final class AppState: ObservableObject {
                 showToast("Styles 3 is skipped for Live Photos; use a still photo for Apple Photos editing.")
             }
 
-            // Stage 1: Capture source (single frame OR HDR exposure bracket — NO early return bypass!)
+            // Stage 1: Capture source (single frame OR selected multi-frame HDR path).
             var primaryCaptured: AGCapturedFrameData?
             var hdrFusedCI: CIImage?
             var hdrCountLabel = ""
+            var hdrGroupLabel: String?
 
-            if config.processingMode == .smartHDR && config.hdrLevel != .off && !cap.format.isRAW && !wantsPortrait {
-                // Cap HDR bracket resolution at 24MP to prevent 3-5x 48MP Jetsam memory spikes
+            let selectedHDREngine = config.resolvedHDRCaptureStrategy
+            if selectedHDREngine == .photonRaw && config.hdrLevel != .off {
+                // RAW burst fusion currently targets the main Photo capture path only.
+                // Portrait depth and Live Photo have separate auxiliary-resource requirements.
+                if !(cap.mode == .photo && !wantsPortrait && !cap.livePhotoEnabled) {
+                    showToast("Photon HDR requires Photo mode, a still capture, and Portrait turned off. Using the normal capture path.")
+                    if cap.mode == .photo && cap.livePhotoEnabled {
+                        lastCaptureNotice = "Photon HDR was skipped to preserve Live Photo video."
+                    }
+                } else {
+                    if cap.resolution != .standard12MP {
+                        showToast("Photon HDR uses a 12MP RAW bracket for memory safety.")
+                    }
+                    let bracketFrames = try await captureEngine.captureExposureBracket(
+                        frameCount: 3,
+                        spreadEV: config.hdrLevel.bracketSpreadEV,
+                        preferRAW: true,
+                        resolution: .standard12MP,
+                        supportedDimensions: supportedDims
+                    )
+                    let midIdx = bracketFrames.count / 2
+                    if !bracketFrames.isEmpty {
+                        primaryCaptured = bracketFrames[midIdx]
+                    }
+
+                    if let fused = photonHDREngine.fuseRAWBracket(bracketFrames, level: config.hdrLevel) {
+                        hdrFusedCI = fused.image
+                        hdrCountLabel = " · Photon RAW HDR \(fused.fusedFrameCount)f"
+                        hdrGroupLabel = "Photon HDR · Bayer RAW (\(fused.fusedFrameCount) frames)"
+                    } else {
+                        // Some lenses/front-camera configurations expose no Bayer RAW bracket.
+                        // Fall back explicitly to processed-frame fusion, never label it RAW HDR.
+                        let processedFrames = bracketFrames.compactMap {
+                            $0.processedData.flatMap { CIImage(data: $0, options: [.applyOrientationProperty: true]) }
+                        }
+                        if processedFrames.count >= 2,
+                           let fused = hdrEngine.fuseFrames(processedFrames, options: AGHDRFusionOptions(level: config.hdrLevel)) {
+                            hdrFusedCI = fused.image
+                            hdrCountLabel = " · Processed HDR fallback \(fused.fusedFrameCount)f"
+                            hdrGroupLabel = "Processed HDR fallback (Bayer RAW unavailable)"
+                            showToast("Bayer RAW unavailable on this camera path; used processed-frame HDR instead.")
+                        } else {
+                            showToast("Photon HDR could not develop a RAW burst. Saving the centre exposure.")
+                        }
+                    }
+                }
+            } else if selectedHDREngine == .opcamera && config.hdrLevel != .off && !cap.format.isRAW && !wantsPortrait && !cap.livePhotoEnabled {
+                // Existing OPcamera processed-frame HDR path, retained as a separate choice.
+                // Limit 48MP brackets to 24MP to avoid multi-frame memory spikes.
                 let bracketRes: AGResolutionPreference = (cap.resolution == .max48MP) ? .balanced24MP : cap.resolution
                 if cap.resolution == .max48MP {
-                    showToast("HDR bracket capped at 24MP for memory safety.")
+                    showToast("OPcamera HDR bracket capped at 24MP for memory safety.")
                 }
                 let bracketFrames = try await captureEngine.captureExposureBracket(
                     frameCount: cap.exposureBracketCount,
@@ -749,6 +799,7 @@ public final class AppState: ObservableObject {
                    let fused = hdrEngine.fuseFrames(ciFrames, options: AGHDRFusionOptions(level: config.hdrLevel)) {
                     hdrFusedCI = fused.image
                     hdrCountLabel = " · HDR \(fused.fusedFrameCount)f"
+                    hdrGroupLabel = "OPcamera HDR (\(fused.fusedFrameCount) frames)"
                 }
             }
 
@@ -955,7 +1006,7 @@ public final class AppState: ObservableObject {
             }
 
             var s3Toast = ""
-            var groupLbl: String? = hdrCountLabel.isEmpty ? nil : "Smart HDR\(hdrCountLabel)"
+            var groupLbl: String? = hdrGroupLabel ?? (hdrCountLabel.isEmpty ? nil : "Smart HDR\(hdrCountLabel)")
             if wantsStyles3 && outputFormat == .heif {
                 do {
                     // Prefer direct HEIC patching when depth was embedded so we don't re-render and strip depth!
@@ -966,7 +1017,8 @@ public final class AppState: ObservableObject {
                         patched = try styles3Bridge.unlockStyles3FromImage(finalCI, renderer: renderer, metadata: captured.metadata)
                     }
                     finalData = patched.data
-                    groupLbl = wantsAppleSoftSkin ? "Apple Soft Skin (Photos)" : "Styles 3 (\(patched.modeLabel))"
+                    let stylesGroup = wantsAppleSoftSkin ? "Apple Soft Skin (Photos)" : "Styles 3 (\(patched.modeLabel))"
+                    groupLbl = groupLbl.map { "\($0) + \(stylesGroup)" } ?? stylesGroup
                     s3Toast = wantsAppleSoftSkin ? " · Apple Soft Skin" : " · S3"
                     lastStyles3Status = wantsAppleSoftSkin
                         ? "Apple Soft Skin metadata ready. Open Photos → Edit → Styles → Customize → Texture → Soft Skin."

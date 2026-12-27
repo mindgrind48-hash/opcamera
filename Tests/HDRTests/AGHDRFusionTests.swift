@@ -2,6 +2,45 @@ import XCTest
 @testable import OPcamera
 
 final class AGHDRFusionTests: XCTestCase {
+    func testPhotonHDRExposureCompensationUsesReferenceMinusFrameBias() {
+        XCTAssertEqual(
+            AGPhotonHDRFusionEngine.exposureCompensationEV(frameExposureBias: 2.0, referenceExposureBias: 0.0),
+            -2.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            AGPhotonHDRFusionEngine.exposureCompensationEV(frameExposureBias: -2.0, referenceExposureBias: 0.0),
+            2.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            AGPhotonHDRFusionEngine.exposureCompensationEV(frameExposureBias: 1.0, referenceExposureBias: 0.5),
+            -0.5,
+            accuracy: 0.0001
+        )
+    }
+
+    func testHDRStrategyPreservesLegacySmartHDRSelection() {
+        var config = AGRenderConfiguration()
+        config.processingMode = .smartHDR
+        XCTAssertEqual(config.resolvedHDRCaptureStrategy, .opcamera)
+
+        config.processingMode = .natural
+        XCTAssertEqual(config.resolvedHDRCaptureStrategy, .appleNative)
+
+        config.hdrCaptureStrategy = .photonRaw
+        XCTAssertEqual(config.resolvedHDRCaptureStrategy, .photonRaw)
+    }
+
+    func testLegacyRenderConfigurationDecodesWithoutHDRStrategyKey() throws {
+        let encoded = try JSONEncoder().encode(AGRenderConfiguration())
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object.removeValue(forKey: "hdrCaptureStrategy")
+        let legacyData = try JSONSerialization.data(withJSONObject: object)
+        let decoded = try JSONDecoder().decode(AGRenderConfiguration.self, from: legacyData)
+        XCTAssertEqual(decoded.resolvedHDRCaptureStrategy, .appleNative)
+    }
+
     func testMultiFrameFusionRecoversHighlightsAndShadowsSimultaneously() {
         let w = 16, h = 16
         let count = w * h

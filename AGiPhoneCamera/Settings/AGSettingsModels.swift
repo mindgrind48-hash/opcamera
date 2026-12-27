@@ -116,6 +116,27 @@ public enum AGHDRLevel: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+/// Still-photo HDR capture path. The optional persisted setting below keeps older
+/// configurations backward-compatible and preserves their former Smart HDR behaviour.
+public enum AGHDRCaptureStrategy: String, CaseIterable, Identifiable, Codable, Sendable {
+    case appleNative = "Apple Native"
+    case opcamera = "OPcamera HDR"
+    case photonRaw = "Photon HDR (RAW)"
+
+    public var id: String { rawValue }
+
+    public var subtitle: String {
+        switch self {
+        case .appleNative:
+            return "Single AVFoundation processed capture · no custom burst merge"
+        case .opcamera:
+            return "Processed exposure bracket · Vision alignment · 16-bit Metal fusion"
+        case .photonRaw:
+            return "3-frame Bayer RAW bracket · exposure normalization · 16-bit Metal fusion · 12MP safety cap"
+        }
+    }
+}
+
 // MARK: - Capture Formats & Aspect Ratios
 
 public enum AGCaptureFormat: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -630,6 +651,9 @@ public struct AGRenderConfiguration: Codable, Equatable, Sendable {
     public var processingIntensity: Double = 50.0
     public var dynamicRangeLevel: AGDynamicRangeLevel = .light
     public var hdrLevel: AGHDRLevel = .auto
+    /// Optional for backward compatibility with presets saved before HDR engine selection existed.
+    /// When nil, prior Smart HDR mode continues to select OPcamera's processed-frame bracket.
+    public var hdrCaptureStrategy: AGHDRCaptureStrategy? = nil
     public var toneFusionRecoverHighlights: Double = 0.0 // 0...1
     public var toneFusionLiftShadows: Double = 0.0       // 0...1
     /// GCam-style Dual Exposure live viewfinder sliders (-1...1 each).
@@ -644,6 +668,13 @@ public struct AGRenderConfiguration: Codable, Equatable, Sendable {
     public var cropAspectRatio: AGAspectRatio? = nil
 
     public init() {}
+
+    /// Older presets had no strategy key. Preserve their previous behaviour:
+    /// Smart HDR means OPcamera bracket fusion; other processing modes use the camera's
+    /// native processed capture unless a strategy is explicitly selected.
+    public var resolvedHDRCaptureStrategy: AGHDRCaptureStrategy {
+        hdrCaptureStrategy ?? (processingMode == .smartHDR ? .opcamera : .appleNative)
+    }
 
     /// True ONLY when at least one software image-processing stage needs to run.
     /// When false, live preview bypasses Core Image & Metal shaders completely (0% GPU heat!).

@@ -253,6 +253,27 @@ public struct AGProDrawer: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack {
+                Text("HDR Engine").font(.system(size: 12, weight: .medium)).foregroundStyle(AGTheme.bone)
+                Spacer()
+                Picker("Engine", selection: Binding(
+                    get: { settings.renderConfig.resolvedHDRCaptureStrategy },
+                    set: { strategy in
+                        settings.renderConfig.hdrCaptureStrategy = strategy
+                        settings.save()
+                    }
+                )) {
+                    ForEach(AGHDRCaptureStrategy.allCases) { strategy in
+                        Text(strategy.rawValue).tag(strategy)
+                    }
+                }
+                .pickerStyle(.menu).tint(AGTheme.amber)
+            }
+            Text(settings.renderConfig.resolvedHDRCaptureStrategy.subtitle)
+                .font(.system(size: 10))
+                .foregroundStyle(AGTheme.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack {
                 Text("HDR Fusion").font(.system(size: 12, weight: .medium)).foregroundStyle(AGTheme.bone)
                 Spacer()
                 Picker("HDR", selection: $settings.renderConfig.hdrLevel) {
