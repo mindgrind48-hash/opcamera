@@ -38,7 +38,7 @@ public final class AGSettingsStore: ObservableObject {
     /// When false (default), original camera buffers go straight to AVAssetWriter for max 4K60/120 performance.
     /// When true, active styles/LUTs/beauty are rendered into the recorded video stream.
     @Published public var applyEffectsToVideo: Bool = false
-    @Published public var controlPanelPlacement: IGControlPanelPlacement = .bottom
+    @Published public var controlPanelPlacement: IGControlPanelPlacement = .top
     @Published public var recordToExternalStorage: Bool = false
     @Published public var externalStoragePath: String? = nil
     @Published public var externalStorageBookmark: Data? = nil
@@ -162,7 +162,7 @@ public final class AGSettingsStore: ObservableObject {
                 applyEffectsToVideo = p.applyEffectsToVideo ?? false
                 intervalometerSeconds = p.intervalometerSeconds ?? 3.0
                 intervalometerCount = p.intervalometerCount ?? 5
-                controlPanelPlacement = p.controlPanelPlacement ?? .bottom
+                controlPanelPlacement = p.controlPanelPlacement ?? .top
                 recordToExternalStorage = p.recordToExternalStorage ?? false
                 externalStoragePath = p.externalStoragePath
                 externalStorageBookmark = p.externalStorageBookmark
@@ -301,7 +301,7 @@ public final class AGSettingsStore: ObservableObject {
         videoStabilizationEnabled = true
         videoLiveBeautyEnabled = false
         applyEffectsToVideo = false
-        controlPanelPlacement = .bottom
+        controlPanelPlacement = .top
         recordToExternalStorage = false
         externalStoragePath = nil
         externalStorageBookmark = nil
