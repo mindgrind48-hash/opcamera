@@ -302,6 +302,8 @@ jobs:
 
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
+          import sys
+
           with open("/tmp/opcamera-jobs.json", encoding="utf-8") as f:
               payload = json.load(f)
 
@@ -313,7 +315,7 @@ jobs:
 
           if job is None:
               print("should_retry=false")
-              print("No IPA build job was found in this workflow attempt.")
+              print("No IPA build job was found in this workflow attempt.", file=sys.stderr)
           else:
               steps = job.get("steps") or []
               runner_id = job.get("runner_id") or 0
@@ -326,14 +328,15 @@ jobs:
               print(f"job_id={job['id']}")
               print(f"should_retry={'true' if is_runner_acquisition_failure else 'false'}")
               if is_runner_acquisition_failure:
-                  print("GitHub cancelled the job before assigning any runner; retrying this job once.")
+                  print("GitHub cancelled the job before assigning any runner; retrying this job once.", file=sys.stderr)
               else:
                   print(
                       "No runner-allocation retry: "
                       f"status={job.get('status')}, "
                       f"conclusion={job.get('conclusion')}, "
                       f"runner_id={runner_id}, "
-                      f"executed_steps={len(steps)}."
+                      f"executed_steps={len(steps)}.",
+                      file=sys.stderr,
                   )
           PY
 
