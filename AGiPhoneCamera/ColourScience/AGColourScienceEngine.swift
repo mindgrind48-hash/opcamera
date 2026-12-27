@@ -384,6 +384,9 @@ public final class AGColourScienceEngine: @unchecked Sendable {
         let a = CGFloat(AGMath.clamp(amount, min: 0, max: 1))
         guard let matrix = CIFilter(name: "CIColorMatrix") else { return processed }
         matrix.setValue(processed, forKey: kCIInputImageKey)
+        matrix.setValue(CIVector(x: a, y: 0, z: 0, w: 0), forKey: "inputRVector")
+        matrix.setValue(CIVector(x: 0, y: a, z: 0, w: 0), forKey: "inputGVector")
+        matrix.setValue(CIVector(x: 0, y: 0, z: a, w: 0), forKey: "inputBVector")
         matrix.setValue(CIVector(x: 0, y: 0, z: 0, w: a), forKey: "inputAVector")
         guard let tinted = matrix.outputImage,
               let comp = CIFilter(name: "CISourceOverCompositing") else { return processed }
