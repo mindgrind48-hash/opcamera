@@ -218,7 +218,7 @@ jobs:
           Build Number: ${GITHUB_RUN_NUMBER}
           Commit SHA: ${GITHUB_SHA}
           Branch/Ref: ${GITHUB_REF_NAME}
-          Runner: macos-26 (GitHub-hosted macOS 26)
+          Runner: macos-26-intel (GitHub-hosted macOS 26 Intel x64)
           Xcode: ${XCODE_VER}
           iOS SDK: ${SDK_VER}
           Minimum Deployment Target: iOS 26.0
