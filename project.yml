@@ -91,7 +91,7 @@ targets:
                 - cube
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.mindgrind.igcam.preset
-            UTTypeDescription: "igcam Preset Config (.igcam)"
+            UTTypeDescription: "OPcamera Preset Config (.igcam)"
             UTTypeConformsTo:
               - public.json
             UTTypeTagSpecification:
@@ -102,7 +102,7 @@ targets:
             LSHandlerRank: Alternate
             LSItemContentTypes:
               - com.mindgrind.igcam.cube
-          - CFBundleTypeName: "igcam Preset (.igcam)"
+          - CFBundleTypeName: "OPcamera Preset (.igcam)"
             LSHandlerRank: Alternate
             LSItemContentTypes:
               - com.mindgrind.igcam.preset
