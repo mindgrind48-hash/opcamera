@@ -18,13 +18,22 @@ public struct IGHardwarePreviewView: UIViewRepresentable {
         view.backgroundColor = .black
         view.previewLayer.session = camera.session
         view.previewLayer.videoGravity = (fitMode == .fit) ? .resizeAspect : .resizeAspectFill
-        camera.attachedPreviewLayer = view.previewLayer
+        view.onDidMoveToWindow = { [weak camera] previewView in
+            guard let camera else { return }
+            if previewView.window != nil {
+                // RotationCoordinator uses the preview layer's position in the interface.
+                // Attach only after UIKit has placed this view in its window.
+                camera.attachedPreviewLayer = previewView.previewLayer
+            } else if camera.attachedPreviewLayer === previewView.previewLayer {
+                camera.attachedPreviewLayer = nil
+            }
+        }
         return view
     }
 
     public func updateUIView(_ uiView: PreviewContainerView, context: Context) {
         uiView.previewLayer.videoGravity = (fitMode == .fit) ? .resizeAspect : .resizeAspectFill
-        if camera.attachedPreviewLayer !== uiView.previewLayer {
+        if uiView.window != nil && camera.attachedPreviewLayer !== uiView.previewLayer {
             camera.attachedPreviewLayer = uiView.previewLayer
         }
     }
@@ -36,5 +45,11 @@ public struct IGHardwarePreviewView: UIViewRepresentable {
     public final class PreviewContainerView: UIView {
         public override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         public var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        public var onDidMoveToWindow: ((PreviewContainerView) -> Void)?
+
+        public override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onDidMoveToWindow?(self)
+        }
     }
 }
