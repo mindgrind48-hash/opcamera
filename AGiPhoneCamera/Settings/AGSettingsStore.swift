@@ -132,6 +132,9 @@ public final class AGSettingsStore: ObservableObject {
                let ov = try? decoder.decode(AGOverlaySettings.self, from: data) {
                 overlays = ov
             }
+            // Keep the two-axis GCam-style highlight/shadow controls discoverable
+            // after upgrades, even when an older saved preference had them hidden.
+            overlays.showDualExposureSliders = true
             if defaults.object(forKey: styles3Key) != nil {
                 autoUnlockStyles3OnSave = defaults.bool(forKey: styles3Key)
             }
