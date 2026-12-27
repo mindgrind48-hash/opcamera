@@ -128,6 +128,14 @@ public struct AGEditorView: View {
                 }
                 .padding(.horizontal, 14)
 
+                Text(item.isLivePhoto
+                     ? "Shalielie's current still-photo port does not modify paired Live Photo video; this item is left unchanged."
+                     : "Prepares editable Styles 3 controls for Apple Photos. Apple's private style renderer runs in Photos, not in OPcamera's live preview.")
+                    .font(.system(size: 9))
+                    .foregroundStyle(AGTheme.muted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 18)
+
                 Picker("Edit", selection: $tab) {
                     Text("Tone").tag(0)
                     Text("Skin").tag(1)
