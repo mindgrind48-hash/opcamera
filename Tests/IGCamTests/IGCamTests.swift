@@ -1065,6 +1065,26 @@ final class IGCamTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: vaultMovieURL.path))
     }
 
+    func testFocusStackMemoryPlanCapsRetainedFullResolutionBuffers() throws {
+        let twoFrames = try XCTUnwrap(
+            AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 2)
+        )
+        XCTAssertFalse(twoFrames.didDownscale)
+        XCTAssertEqual(twoFrames.width, 4032)
+        XCTAssertEqual(twoFrames.height, 3024)
+        XCTAssertLessThanOrEqual(twoFrames.projectedSourceByteCount, twoFrames.sourceByteBudget)
+
+        let twelveFrames = try XCTUnwrap(
+            AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 12)
+        )
+        XCTAssertTrue(twelveFrames.didDownscale)
+        XCTAssertLessThan(twelveFrames.width * twelveFrames.height, 4032 * 3024)
+        XCTAssertLessThanOrEqual(twelveFrames.projectedSourceByteCount, twelveFrames.sourceByteBudget)
+
+        XCTAssertNil(AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 1))
+        XCTAssertNil(AGPanoramaEngine.focusStackMemoryPlan(width: 0, height: 3024, frameCount: 5))
+    }
+
     func testVideoWriterRotationConfigUsesMetadataTransformFor90And270() {
         let r90 = AGVideoEngine.writerRotationConfig(captureAngleDegrees: 90, targetPortrait: true)
         XCTAssertFalse(r90.writerPortrait)
