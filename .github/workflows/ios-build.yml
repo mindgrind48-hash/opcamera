@@ -1,0 +1,355 @@
+name: OPcamera iOS Build
+
+on:
+  push:
+    branches: [ main, feature/portrait-skin-gcam-core ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish GitHub Release with OPcamera.ipa"
+        required: false
+        default: "false"
+        type: string
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build-test-package:
+    name: Build, Test & Package OPcamera.ipa
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify macOS runner, select newest Xcode & check iOS SDK
+        run: |
+          set -euo pipefail
+          echo "=== System ==="
+          sw_vers
+          uname -m | grep -qx "x86_64" || { echo "ERROR: Expected Intel x86_64 runner" >&2; exit 1; }
+          uname -m
+          echo "=== Installed Xcode 26 toolchains ==="
+          ls -d /Applications/Xcode_26*.app
+          NEWEST_XCODE="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          apps = [p for p in Path("/Applications").glob("Xcode_26*.app") if p.is_dir()]
+          apps.sort(key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.name)))
+          print(apps[-1] if apps else "")
+          PY
+          )"
+          test -n "$NEWEST_XCODE" || { echo "ERROR: No Xcode 26.x installation found" >&2; exit 1; }
+          echo "Selecting: $NEWEST_XCODE"
+          sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
+          echo "=== Selected Xcode ==="
+          XCODE_VERSION="$(xcodebuild -version)"
+          printf '%s\n' "$XCODE_VERSION"
+          case "$XCODE_VERSION" in
+            "Xcode 26."*) ;;
+            *) echo "ERROR: Xcode 26.x is required on this runner" >&2; exit 1 ;;
+          esac
+          echo "=== SDKs ==="
+          xcodebuild -showsdks
+          echo "=== Available iOS Simulators ==="
+          xcrun simctl list devices available | grep -i iphone || true
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            echo "Installing prebuilt XcodeGen binary..."
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip && unzip -q /tmp/xcodegen.zip -d /tmp; then
+              sudo cp /tmp/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+              sudo mkdir -p /usr/local/share/xcodegen
+              sudo cp -R /tmp/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/
+            else
+              brew install xcodegen
+            fi
+          fi
+          xcodegen --version
+
+      - name: Ensure Metal Toolchain is installed & pre-verify AGShaders.metal
+        run: |
+          set -euo pipefail
+          echo "=== Checking Metal Toolchain ==="
+          if ! xcrun -sdk iphonesimulator metal --version >/dev/null 2>&1; then
+            echo "Metal Toolchain missing; downloading component..."
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphonesimulator metal --version
+          xcrun -sdk iphonesimulator metal -c -target air64-apple-ios26.0-simulator AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/AGShaders_sim.air 2>&1
+          xcrun -sdk iphoneos metal -c -target air64-apple-ios26.0 AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/AGShaders_dev.air 2>&1
+          echo "OK: AGShaders.metal compiled cleanly for both Simulator and Device!"
+
+      - name: Generate OPcamera.xcodeproj
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          ls -la OPcamera.xcodeproj
+
+      - name: Run Automated Unit Tests (iOS Simulator)
+        run: |
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for rt, devs in data.get('devices', {}).items():
+              if 'iOS' not in rt:
+                  continue
+              ver = tuple(int(x) for x in re.findall(r'\d+', rt))
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      score = (3 if '17 Pro Max' in d['name'] else (2 if 'Pro Max' in d['name'] else 1), ver, d['name'])
+                      candidates.append((score, d['udid'], d['name'], rt))
+          if not candidates:
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          print(candidates[0][1])
+          ")
+          echo "Selected Simulator UDID: $SIM_ID"
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          rm -rf build/test.xcresult
+          xcodebuild test \
+            -project OPcamera.xcodeproj \
+            -scheme OPcamera \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -configuration Debug \
+            -resultBundlePath build/test.xcresult \
+            -parallel-testing-enabled NO \
+            -jobs 2 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            > test.log 2>&1 || {
+              echo "=== XCODEBUILD ERRORS ==="
+              grep -nE "error:|BUILD FAILED|TEST FAILED|fatal error:|Test Case .* failed|XCTAssert" test.log | head -n 120 || true
+              echo "=== TEST.LOG TAIL ==="
+              tail -n 120 test.log || true
+              exit 65
+            }
+          grep -E "Executed [1-9][0-9]* tests" test.log || { echo "ERROR: Zero tests executed!"; tail -n 60 test.log; exit 1; }
+          tail -n 40 test.log
+
+      - name: Upload Test Logs on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OPcamera-test-logs
+          path: |
+            test.log
+            build.log
+            build/test.xcresult
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Build Release App for Physical iPhone Hardware (arm64)
+        run: |
+          set -euo pipefail
+          rm -rf build
+          xcodebuild build \
+            -project OPcamera.xcodeproj \
+            -scheme OPcamera \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            -jobs 2 \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO \
+            > build.log 2>&1 || {
+              echo "=== RELEASE BUILD ERRORS ==="
+              grep -nE "error:|BUILD FAILED|fatal error:" build.log | head -n 120 || true
+              echo "=== BUILD.LOG TAIL ==="
+              tail -n 120 build.log || true
+              exit 65
+            }
+          tail -n 25 build.log
+
+      - name: Validate App Bundle & Package Unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/OPcamera.app"
+          test -d "$APP_PATH" || { echo "ERROR: Missing $APP_PATH"; exit 1; }
+
+          echo "=== App Bundle Contents ==="
+          ls -la "$APP_PATH"
+          echo "=== Binary Architecture ==="
+          file "$APP_PATH/OPcamera"
+          lipo -info "$APP_PATH/OPcamera" | tee /tmp/lipo.txt
+          grep -q "arm64" /tmp/lipo.txt || { echo "ERROR: Missing arm64 slice"; exit 1; }
+          echo "=== Info.plist ==="
+          plutil -lint "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_PATH/Info.plist"
+          echo "=== Metal Library Check ==="
+          test -s "$APP_PATH/default.metallib" || { echo "ERROR: default.metallib missing or empty!"; exit 1; }
+          ls -la "$APP_PATH/default.metallib"
+          echo "=== StylePortCore Profiles & License Check ==="
+          test -f "$APP_PATH/Profiles/48-12/manifest.json" && echo "OK: Profiles/48-12/manifest.json bundled"
+          test -f "$APP_PATH/Profiles/45-15/manifest.json" && echo "OK: Profiles/45-15/manifest.json bundled"
+          test -f "$APP_PATH/Profiles/live-photo-video/template.mov" && echo "OK: live-photo-video/template.mov bundled"
+          test -f "$APP_PATH/NOTICE.md" && echo "OK: NOTICE.md bundled"
+          test -f "$APP_PATH/LICENSE" && echo "OK: StylePortCore LICENSE bundled"
+
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist
+          zip -qry OPcamera.ipa Payload
+          unzip -t OPcamera.ipa | tail -n 5
+          shasum -a 256 OPcamera.ipa > OPcamera.ipa.sha256
+          shasum -a 256 -c OPcamera.ipa.sha256
+          cat OPcamera.ipa.sha256
+
+          cd ..
+          zip -qry dist/OPcamera.xcodeproj.zip OPcamera.xcodeproj
+
+          XCODE_VER=$(xcodebuild -version | tr '\n' ' ')
+          SDK_VER=$(xcodebuild -showsdks | grep iphoneos | tail -n 1 | xargs)
+          APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
+          SHA_SUM=$(awk '{print $1}' dist/OPcamera.ipa.sha256)
+          IPA_SIZE=$(wc -c < dist/OPcamera.ipa | xargs)
+          cat > dist/BUILD_INFO.txt <<EOF
+          Application: OPcamera
+          Bundle ID: com.mindgrind.opcamera
+          Version: ${APP_VER}
+          Build Number: ${GITHUB_RUN_NUMBER}
+          Commit SHA: ${GITHUB_SHA}
+          Branch/Ref: ${GITHUB_REF_NAME}
+          Runner: macos-26-intel (GitHub-hosted macOS 26 Intel x64)
+          Xcode: ${XCODE_VER}
+          iOS SDK: ${SDK_VER}
+          Minimum Deployment Target: iOS 26.0
+          Signing Status: UNSIGNED (requires signing via AltStore/SideStore/Sideloadly/Feather before install)
+          IPA Filename: OPcamera.ipa
+          IPA Size (bytes): ${IPA_SIZE}
+          SHA-256: ${SHA_SUM}
+          Third-Party Notice: Vendor/StylePortCore (nathanatgit/Shalielie) licensed under MITNC-1.0
+          Built At (UTC): $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          EOF
+          cat dist/BUILD_INFO.txt
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OPcamera-unsigned-ipa
+          path: |
+            dist/OPcamera.ipa
+            dist/OPcamera.ipa.sha256
+            dist/BUILD_INFO.txt
+            dist/OPcamera.xcodeproj.zip
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release (on tag push or manual flag)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/OPcamera.app"
+          APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
+          TAG="${GITHUB_REF_NAME}"
+          if ! [[ "$TAG" == v* ]]; then
+            TAG="v${APP_VER}"
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
+            --title "OPcamera ${TAG} (Unsigned IPA)" \
+            --notes "Unsigned OPcamera build with GCam suite, iPhone 17 Pro Max square Center Stage front-camera fix, GPU Metal 16-bit HDR+/Dual Exposure/Skin Retouching, and StylePortCore Styles 3 bridge."
+          gh release upload "$TAG" \
+            dist/OPcamera.ipa \
+            dist/OPcamera.ipa.sha256 \
+            dist/BUILD_INFO.txt \
+            --clobber
+
+  retry-unacquired-macos-once:
+    name: Retry once if GitHub does not provision the Intel runner
+    if: always()
+    needs: build-test-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Detect a hosted-runner acquisition cancellation
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # This is intentionally a one-time retry. The rerun of the build job
+          # does not rerun this watchdog job.
+          if [[ "${GITHUB_RUN_ATTEMPT}" != "1" ]]; then
+            echo "This workflow attempt is already a retry; no further retry will be started."
+            echo "should_retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" > /tmp/opcamera-jobs.json
+
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import sys
+
+          with open("/tmp/opcamera-jobs.json", encoding="utf-8") as f:
+              payload = json.load(f)
+
+          job = next(
+              (item for item in payload.get("jobs", [])
+               if item.get("name") == "Build, Test & Package OPcamera.ipa"),
+              None,
+          )
+
+          if job is None:
+              print("should_retry=false")
+              print("No IPA build job was found in this workflow attempt.", file=sys.stderr)
+          else:
+              steps = job.get("steps") or []
+              runner_id = job.get("runner_id") or 0
+              is_runner_acquisition_failure = (
+                  job.get("status") == "completed"
+                  and job.get("conclusion") == "cancelled"
+                  and runner_id == 0
+                  and len(steps) == 0
+              )
+              print(f"job_id={job['id']}")
+              print(f"should_retry={'true' if is_runner_acquisition_failure else 'false'}")
+              if is_runner_acquisition_failure:
+                  print("GitHub cancelled the job before assigning any runner; retrying this job once.", file=sys.stderr)
+              else:
+                  print(
+                      "No runner-allocation retry: "
+                      f"status={job.get('status')}, "
+                      f"conclusion={job.get('conclusion')}, "
+                      f"runner_id={runner_id}, "
+                      f"executed_steps={len(steps)}.",
+                      file=sys.stderr,
+                  )
+          PY
+
+      - name: Retry the cancelled IPA build job once
+        if: steps.classify.outputs.should_retry == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ steps.classify.outputs.job_id }}
+        run: |
+          set -euo pipefail
+          echo "Retrying only cancelled pre-run job $JOB_ID"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB_ID}/rerun"

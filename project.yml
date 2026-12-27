@@ -1,0 +1,139 @@
+name: OPcamera
+options:
+  bundleIdPrefix: com.mindgrind
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_BITCODE: NO
+    CODE_SIGN_STYLE: Manual
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "4"
+    SUPPORTS_MACCATALYST: NO
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+
+targets:
+  OPcamera:
+    type: application
+    platform: iOS
+    sources:
+      - path: AGiPhoneCamera
+        excludes:
+          - "**/*.md"
+      - path: Vendor/StylePortCore/Sources
+        excludes:
+          - "**/*.md"
+      - path: Vendor/StylePortCore/Resources/Profiles
+        buildPhase: resources
+        type: folder
+      - path: NOTICE.md
+        buildPhase: resources
+      - path: Vendor/StylePortCore/LICENSE
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: OPcamera
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera
+        INFOPLIST_FILE: AGiPhoneCamera/App/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        MTL_FAST_MATH: YES
+        ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    info:
+      path: AGiPhoneCamera/App/Info.plist
+      properties:
+        CFBundleDisplayName: "OPcamera"
+        CFBundleName: "OPcamera"
+        CFBundleShortVersionString: "1.2.0"
+        CFBundleVersion: "4"
+        UILaunchStoryboardName: LaunchScreen
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: true
+        UIUserInterfaceStyle: Dark
+        NSCameraUsageDescription: "OPcamera uses the camera for live photography, RAW/ProRAW capture, GCam HDR+, Night Sight, Astrophotography, Face Retouching, Portrait depth, Action Pan, and video recording. All processing runs locally on-device."
+        NSMicrophoneUsageDescription: "OPcamera uses the microphone to record synchronized audio during video capture."
+        NSPhotoLibraryUsageDescription: "OPcamera accesses your photo library to browse, inspect metadata, non-destructively edit photographs, and optionally unlock iOS 27 Styles 3 editing."
+        NSPhotoLibraryAddUsageDescription: "OPcamera saves your captured photographs, RAW files, Live Photos, videos, and edited exports to your photo library."
+        NSMotionUsageDescription: "OPcamera uses gyroscope and motion sensors for the horizon level, tripod stability detection in Astrophotography, and stabilization guidance."
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportsDocumentBrowser: false
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.mindgrind.igcam.cube
+            UTTypeDescription: "3D Color Lookup Table (.cube)"
+            UTTypeConformsTo:
+              - public.plain-text
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - cube
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.mindgrind.igcam.preset
+            UTTypeDescription: "OPcamera Preset Config (.igcam)"
+            UTTypeConformsTo:
+              - public.json
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - igcam
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: "3D LUT (.cube)"
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.mindgrind.igcam.cube
+          - CFBundleTypeName: "OPcamera Preset (.igcam)"
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.mindgrind.igcam.preset
+
+  OPcameraTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+        excludes:
+          - "**/*.md"
+    dependencies:
+      - target: OPcamera
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OPcamera.app/OPcamera"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+
+schemes:
+  OPcamera:
+    build:
+      targets:
+        OPcamera: all
+        OPcameraTests: [test]
+    test:
+      gatherCoverageData: false
+      targets:
+        - OPcameraTests
+    archive:
+      config: Release

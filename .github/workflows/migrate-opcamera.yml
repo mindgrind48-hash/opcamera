@@ -1,0 +1,694 @@
+name: Bootstrap OPcamera from pinned IGCam source
+
+on:
+  # This bootstrap copies a pinned legacy tree over the destination checkout.
+  # Require explicit confirmation and permit it on main only.
+  workflow_dispatch:
+    inputs:
+      confirm_bootstrap:
+        description: "Confirm replacing main with the pinned legacy bootstrap source"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: opcamera-bootstrap-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  migrate-build-test:
+    if: github.ref == 'refs/heads/main' && inputs.confirm_bootstrap == true
+    name: Migrate, rebrand, build and test OPcamera
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - name: Checkout destination branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Fast-forward checkout to the latest destination branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin "${GITHUB_REF_NAME}"
+          git merge --ff-only "origin/${GITHUB_REF_NAME}"
+
+
+      - name: Fetch and verify the pinned source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_REPO="https://github.com/mindgrind48-hash/igcam.git"
+          SOURCE_SHA="ae2972b7b0a952d6decfe1f54163963de379e121"
+          git clone --quiet "$SOURCE_REPO" /tmp/igcam-source
+          git -C /tmp/igcam-source checkout --quiet --detach "$SOURCE_SHA"
+          ACTUAL_SHA="$(git -C /tmp/igcam-source rev-parse HEAD)"
+          test "$ACTUAL_SHA" = "$SOURCE_SHA"
+          echo "Verified source commit: $ACTUAL_SHA"
+          git -C /tmp/igcam-source show -s --format='%H%n%P%n%s%n%ci' HEAD
+
+      - name: Copy complete source tree and rebrand
+        shell: bash
+        run: |
+          set -euo pipefail
+          rsync -a --exclude='.git/' /tmp/igcam-source/ ./
+          python3 <<'PY'
+          from pathlib import Path
+          import subprocess
+          import re
+
+          source = Path("/tmp/igcam-source")
+          root = Path(".")
+          source_sha = "ae2972b7b0a952d6decfe1f54163963de379e121"
+
+          # Rebrand XcodeGen targets, scheme, bundle IDs and user-facing metadata.
+          project_path = root / "project.yml"
+          project = project_path.read_text(encoding="utf-8")
+          replacements = [
+              ("name: igcam\n", "name: OPcamera\n"),
+              ("  igcam:\n", "  OPcamera:\n"),
+              ("  igcamTests:\n", "  OPcameraTests:\n"),
+              ("PRODUCT_NAME: igcam", "PRODUCT_NAME: OPcamera"),
+              ("PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam.tests",
+               "PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera.tests"),
+              ("PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam\n",
+               "PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera\n"),
+              ('CFBundleDisplayName: "igcam"', 'CFBundleDisplayName: "OPcamera"'),
+              ('CFBundleName: "igcam"', 'CFBundleName: "OPcamera"'),
+              ("igcam uses", "OPcamera uses"),
+              ("$(BUILT_PRODUCTS_DIR)/igcam.app/igcam",
+               "$(BUILT_PRODUCTS_DIR)/OPcamera.app/OPcamera"),
+              ("- target: igcam\n", "- target: OPcamera\n"),
+              ("        igcamTests: [test]", "        OPcameraTests: [test]"),
+              ("        - igcamTests", "        - OPcameraTests"),
+              ("        igcam: all", "        OPcamera: all"),
+              ("igcam accesses", "OPcamera accesses"),
+              ("igcam saves", "OPcamera saves"),
+          ]
+          for old, new in replacements:
+              if old not in project:
+                  raise SystemExit(f"Expected project.yml identity token missing: {old!r}")
+              project = project.replace(old, new)
+          if "  igcam:" in project or "igcamTests" in project:
+              raise SystemExit("Old Xcode target/scheme names remain in project.yml")
+          if "com.mindgrind.igcam.tests" in project or (
+              "PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam" in project
+          ):
+              raise SystemExit("Old app/test bundle identifier remains in project.yml")
+          project_path.write_text(project, encoding="utf-8")
+          # The application target was renamed, so XCTest must import the new Swift module.
+          rebranded_test_paths = set()
+          for test_path in sorted((root / "Tests").rglob("*.swift")):
+              original_test = test_path.read_text(encoding="utf-8")
+              updated_test = original_test.replace("@testable import igcam", "@testable import OPcamera")
+              if updated_test != original_test:
+                  test_path.write_text(updated_test, encoding="utf-8")
+                  rebranded_test_paths.add(test_path.relative_to(root).as_posix())
+
+
+          # Bound Focus Stack's retained source RGBA buffers. A 12-frame 12MP stack
+          # previously retained about 558 MiB of pixel arrays before fusion/output copies.
+          focus_path = root / "AGiPhoneCamera/Panorama/AGPanoramaEngine.swift"
+          focus = focus_path.read_text(encoding="utf-8")
+
+          old_result_pattern = r"public struct AGFocusStackResult: Sendable \{\s+public let image: CIImage\s+public let sourceFrameCount: Int\s+\}"
+          new_result = "\n".join([
+              "public struct AGFocusStackMemoryPlan: Equatable, Sendable {",
+              "    public let width: Int",
+              "    public let height: Int",
+              "    public let sourceByteBudget: Int",
+              "    public let projectedSourceByteCount: Int",
+              "    public let didDownscale: Bool",
+              "}",
+              "",
+              "public struct AGFocusStackResult: Sendable {",
+              "    public let image: CIImage",
+              "    public let sourceFrameCount: Int",
+              "    public let outputWidth: Int",
+              "    public let outputHeight: Int",
+              "    public let wasDownscaledForMemoryBudget: Bool",
+              "}"
+          ])
+          focus, replaced_result = re.subn(old_result_pattern, lambda _: new_result, focus, count=1)
+          if replaced_result != 1:
+              raise SystemExit("Expected Focus Stack result declaration not found.")
+          old_constant = "    private static let maxFrameEdge: CGFloat = 2400.0\n"
+          if old_constant not in focus:
+              raise SystemExit("Expected Panorama memory constant not found.")
+          focus = focus.replace(
+              old_constant,
+              old_constant + "    private static let maxFocusStackSourceBytes = 128 * 1024 * 1024\n",
+              1
+          )
+
+          new_focus_methods = r"""    /// Creates a checked memory plan for the aggregate retained source RGBA buffers.
+          /// The 128 MiB budget excludes the fused output and Core Image/GPU transients, so it
+          /// leaves room for those allocations instead of budgeting each frame independently.
+          public static func focusStackMemoryPlan(
+              width: Int,
+              height: Int,
+              frameCount: Int
+          ) -> AGFocusStackMemoryPlan? {
+              guard width > 0, height > 0, frameCount >= 2 else { return nil }
+              let budget = maxFocusStackSourceBytes
+              let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+              guard !pixelOverflow else { return nil }
+              let (sourceBytesPerFrame, sourceOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+              guard !sourceOverflow else { return nil }
+              let allowedBytesPerFrame = budget / frameCount
+              guard allowedBytesPerFrame >= 4 else { return nil }
+
+              if sourceBytesPerFrame <= allowedBytesPerFrame {
+                  return AGFocusStackMemoryPlan(
+                      width: width,
+                      height: height,
+                      sourceByteBudget: budget,
+                      projectedSourceByteCount: sourceBytesPerFrame * frameCount,
+                      didDownscale: false
+                  )
+              }
+
+              let allowedPixelsPerFrame = allowedBytesPerFrame / 4
+              guard allowedPixelsPerFrame > 0 else { return nil }
+              var scale = sqrt(Double(allowedPixelsPerFrame) / Double(pixelCount))
+              for _ in 0..<16 {
+                  let targetWidth = max(1, min(width, Int(floor(Double(width) * scale))))
+                  let targetHeight = max(1, min(height, Int(floor(Double(height) * scale))))
+                  let (targetPixels, targetPixelOverflow) = targetWidth.multipliedReportingOverflow(by: targetHeight)
+                  if !targetPixelOverflow {
+                      let (targetBytes, targetByteOverflow) = targetPixels.multipliedReportingOverflow(by: 4)
+                      if !targetByteOverflow && targetBytes <= allowedBytesPerFrame {
+                          return AGFocusStackMemoryPlan(
+                              width: targetWidth,
+                              height: targetHeight,
+                              sourceByteBudget: budget,
+                              projectedSourceByteCount: targetBytes * frameCount,
+                              didDownscale: true
+                          )
+                      }
+                  }
+                  scale *= 0.995
+              }
+              return nil
+          }
+
+          public func focusStack(_ frames: [CIImage]) -> AGFocusStackResult? {
+              guard frames.count >= 2 else {
+                  AGLogger.studio.warning("Focus stacking requires at least 2 bracketed frames.")
+                  return nil
+              }
+              let sourceBounds = frames[0].extent.integral
+              let sourceWidth = Int(sourceBounds.width)
+              let sourceHeight = Int(sourceBounds.height)
+              guard sourceWidth > 0, sourceHeight > 0,
+                    let plan = Self.focusStackMemoryPlan(
+                      width: sourceWidth,
+                      height: sourceHeight,
+                      frameCount: frames.count
+                    ) else {
+                  AGLogger.studio.warning("Focus stacking cancelled: invalid dimensions or memory budget.")
+                  return nil
+              }
+
+              let renderBounds = CGRect(x: 0, y: 0, width: plan.width, height: plan.height)
+              let scaleX = CGFloat(plan.width) / CGFloat(sourceWidth)
+              let scaleY = CGFloat(plan.height) / CGFloat(sourceHeight)
+              let expectedByteCount = plan.width * plan.height * 4
+              var buffers: [[UInt8]] = []
+              buffers.reserveCapacity(frames.count)
+
+              for frame in frames {
+                  let frameBounds = frame.extent.integral
+                  guard Int(frameBounds.width) == sourceWidth,
+                        Int(frameBounds.height) == sourceHeight else {
+                      AGLogger.studio.warning("Skipping focus frame with mismatched dimensions.")
+                      continue
+                  }
+                  let normalized = frame.transformed(
+                      by: CGAffineTransform(translationX: -frameBounds.minX, y: -frameBounds.minY)
+                  )
+                  let scaled = normalized
+                      .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                      .cropped(to: renderBounds)
+                  guard let buffer = renderer.renderToRGBA8(scaled, extent: renderBounds),
+                        buffer.width == plan.width,
+                        buffer.height == plan.height,
+                        buffer.bytes.count == expectedByteCount else {
+                      continue
+                  }
+                  buffers.append(buffer.bytes)
+              }
+
+              guard buffers.count >= 2 else { return nil }
+              let fused = Self.focusStackRGBA8(buffers, width: plan.width, height: plan.height)
+              let (pixelCount, pixelOverflow) = plan.width.multipliedReportingOverflow(by: plan.height)
+              guard !pixelOverflow else { return nil }
+              let (requiredBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+              guard !byteOverflow, fused.count == requiredBytes,
+                    let provider = CGDataProvider(data: Data(fused) as CFData),
+                    let cgImage = CGImage(
+                      width: plan.width,
+                      height: plan.height,
+                      bitsPerComponent: 8,
+                      bitsPerPixel: 32,
+                      bytesPerRow: plan.width * 4,
+                      space: renderer.colourSpace,
+                      bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                      provider: provider,
+                      decode: nil,
+                      shouldInterpolate: true,
+                      intent: .defaultIntent
+                    ) else {
+                  return nil
+              }
+              return AGFocusStackResult(
+                  image: CIImage(cgImage: cgImage),
+                  sourceFrameCount: buffers.count,
+                  outputWidth: plan.width,
+                  outputHeight: plan.height,
+                  wasDownscaledForMemoryBudget: plan.didDownscale
+              )
+          }
+
+          public static func focusStackRGBA8"""
+          pattern = r"    public func focusStack\(_ frames: \[CIImage\]\) -> AGFocusStackResult\? \{.*?\n    \}\n\n    public static func focusStackRGBA8"
+          focus, replaced = re.subn(pattern, new_focus_methods, focus, count=1, flags=re.DOTALL)
+          if replaced != 1:
+              raise SystemExit(f"Expected one Focus Stack method; replaced {replaced}.")
+          focus_path.write_text(focus, encoding="utf-8")
+
+          # Propagate the actual safe output dimensions to the user-facing save confirmation.
+          app_path = root / "AGiPhoneCamera/App/AppState.swift"
+          app_state = app_path.read_text(encoding="utf-8")
+          old_tuple = "() -> (data: Data, count: Int)? in"
+          new_tuple = "() -> (data: Data, count: Int, downscaled: Bool, width: Int, height: Int)? in"
+          if old_tuple not in app_state:
+              raise SystemExit("Focus Stack detached-task result type was not found.")
+          app_state = app_state.replace(old_tuple, new_tuple, 1)
+          old_return = "                    return (data, stacked.sourceFrameCount)"
+          new_return = """                    return (
+                        data,
+                        stacked.sourceFrameCount,
+                        stacked.wasDownscaledForMemoryBudget,
+                        stacked.outputWidth,
+                        stacked.outputHeight
+                    )"""
+          if old_return not in app_state:
+              raise SystemExit("Focus Stack detached-task return was not found.")
+          app_state = app_state.replace(old_return, new_return, 1)
+          old_toast = r'                self.showToast("Focus stack saved (\(encoded.count) frames)\(vaultSuffix)")'
+          new_toast = r"""                let memoryNote = encoded.downscaled
+                    ? " · memory-safe output \(encoded.width)×\(encoded.height)"
+                    : ""
+                self.showToast("Focus stack saved (\(encoded.count) frames)\(memoryNote)\(vaultSuffix)")"""
+          if old_toast not in app_state:
+              raise SystemExit("Focus Stack save confirmation was not found.")
+          app_state = app_state.replace(old_toast, new_toast, 1)
+          app_path.write_text(app_state, encoding="utf-8")
+
+          # Add a deterministic regression test for the maximum 12-frame 12MP use case.
+          test_path = root / "Tests/IGCamTests/IGCamTests.swift"
+          test_text = test_path.read_text(encoding="utf-8")
+          test_marker = "    func testVideoWriterRotationConfigUsesMetadataTransformFor90And270() {"
+          test_body = """    func testFocusStackMemoryPlanCapsRetainedFullResolutionBuffers() throws {
+                  let twoFrames = try XCTUnwrap(
+                      AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 2)
+                  )
+                  XCTAssertFalse(twoFrames.didDownscale)
+                  XCTAssertEqual(twoFrames.width, 4032)
+                  XCTAssertEqual(twoFrames.height, 3024)
+                  XCTAssertLessThanOrEqual(twoFrames.projectedSourceByteCount, twoFrames.sourceByteBudget)
+
+                  let twelveFrames = try XCTUnwrap(
+                      AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 12)
+                  )
+                  XCTAssertTrue(twelveFrames.didDownscale)
+                  XCTAssertLessThan(twelveFrames.width * twelveFrames.height, 4032 * 3024)
+                  XCTAssertLessThanOrEqual(twelveFrames.projectedSourceByteCount, twelveFrames.sourceByteBudget)
+
+                  XCTAssertNil(AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 1))
+                  XCTAssertNil(AGPanoramaEngine.focusStackMemoryPlan(width: 0, height: 3024, frameCount: 5))
+              }
+
+          """
+          if test_marker not in test_text:
+              raise SystemExit("Focus Stack regression test insertion point was not found.")
+          if "testFocusStackMemoryPlanCapsRetainedFullResolutionBuffers" not in test_text:
+              test_text = test_text.replace(test_marker, test_body + test_marker, 1)
+          test_path.write_text(test_text, encoding="utf-8")
+
+          # Rebrand the copied CI workflow while preserving its build/test/package logic.
+          workflow_path = root / ".github/workflows/ios-build.yml"
+          workflow = workflow_path.read_text(encoding="utf-8")
+          workflow = workflow.replace("igcam", "OPcamera")
+          workflow = workflow.replace("com.mindgrind.OPcamera", "com.mindgrind.opcamera")
+          workflow = re.sub(
+              r"(?m)^(\s*runs-on:\s*)macos-26\s*$",
+              r"\1macos-26-intel",
+              workflow
+          )
+          workflow = re.sub(
+              r"(?m)^(\s*Runner:\s*).*$",
+              r"\1macos-26-intel (GitHub-hosted macOS 26 Intel x64)",
+              workflow
+          )
+          workflow = workflow.replace(
+              '          echo "=== System ==="\n          sw_vers\n          uname -m',
+              '          echo "=== System ==="\n          sw_vers\n          uname -m | grep -qx "x86_64" || { echo "ERROR: Expected Intel x86_64 runner" >&2; exit 1; }\n          uname -m'
+          )
+          workflow = workflow.replace(
+              '          xcodebuild -version\n          echo "=== SDKs ==="',
+              '          xcodebuild -version\n          xcodebuild -version | grep -Eq \'^Xcode 26\\.\' || { echo "ERROR: Xcode 26.x is required on this runner" >&2; exit 1; }\n          echo "=== SDKs ==="'
+          )
+          if "runs-on: macos-26-intel" not in workflow:
+              raise SystemExit("Copied iOS workflow must use macos-26-intel")
+          if "Expected Intel x86_64 runner" not in workflow or "Xcode 26.x is required" not in workflow:
+              raise SystemExit("Copied iOS workflow is missing Intel/Xcode validation guards")
+          workflow_path.write_text(workflow, encoding="utf-8")
+
+          # Preserve the original feature documentation in Documentation/ while creating
+          # an OPcamera-specific front page that does not overstate feature validation.
+          readme = """# OPcamera
+
+          OPcamera is the rebranded continuation of the IGCam iOS camera project. It is a native
+          Swift/SwiftUI application built with AVFoundation, Core Image, Metal, Vision and the
+          vendored StylePortCore implementation.
+
+          ## Source and migration
+
+          - Source repository: https://github.com/mindgrind48-hash/igcam (read-only during this migration)
+          - Pinned source commit: `ae2972b7b0a952d6decfe1f54163963de379e121`
+          - Application source baseline: `fb68c99d322addaa4d3511eb7f90afd207aa1d3c`
+          - Destination repository: https://github.com/mindgrind48-hash/opcamera
+          - Migration record: [Documentation/MIGRATION/OPCAMERA_MIGRATION.md](Documentation/MIGRATION/OPCAMERA_MIGRATION.md)
+
+          The pinned source commit is the newest relevant source head inspected. Its only change
+          relative to the round-7 application commit is the GitHub Actions runner selection. The
+          app source itself is the full round-7 tree; this repository preserves all tracked source,
+          tests, assets, research, licences and vendored binary resources from that commit.
+
+          ## Build
+
+          Requirements: Xcode 26 or newer with an iOS 26 SDK, and XcodeGen.
+
+          ```sh
+          xcodegen generate --spec project.yml
+          xcodebuild test -project OPcamera.xcodeproj -scheme OPcamera \
+            -destination 'platform=iOS Simulator,name=iPhone 17 Pro Max'
+          xcodebuild build -project OPcamera.xcodeproj -scheme OPcamera \
+            -configuration Release -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
+          ```
+
+          GitHub Actions is defined in [ios-build.yml](.github/workflows/ios-build.yml). CI produces
+          an unsigned IPA when the hosted Xcode runner supports the requested SDK and simulator.
+          An unsigned IPA is not installable until it is signed with the user's own Apple signing
+          credentials.
+
+          ## Identity and compatibility
+
+          - App display name: **OPcamera**
+          - Bundle identifier: `com.mindgrind.opcamera`
+          - Test bundle identifier: `com.mindgrind.opcamera.tests`
+          - The legacy `.igcam` preset extension and its Uniform Type Identifiers are retained
+            intentionally so existing preset files remain interoperable.
+          - Internal Swift module/type names and the IGCam feature subsystem names are retained
+            where renaming them would add risk without changing user-visible identity.
+
+          ## Feature documentation
+
+          See [Feature Inventory](Documentation/ARCHITECTURE/FEATURE_INVENTORY.md),
+          [Architecture](Documentation/ARCHITECTURE/ARCHITECTURE.md),
+          [Apple Hardware Compatibility](RESEARCH/APPLE_HARDWARE_COMPATIBILITY.md), and
+          [Testing Notes](Documentation/TESTING/IMAGE_QUALITY_REPORT.md). A documented or visible
+          feature is not proof of physical-device validation; check the migration report and CI
+          results for the exact validation evidence.
+
+          ## Third-party notices
+
+          The StylePortCore code and resources remain in `Vendor/StylePortCore`. Preserve the
+          bundled [LICENSE](Vendor/StylePortCore/LICENSE) and [NOTICE](NOTICE.md) when distributing.
+          """
+          (root / "README.md").write_text(readme, encoding="utf-8")
+
+          migration_dir = root / "Documentation/MIGRATION"
+          migration_dir.mkdir(parents=True, exist_ok=True)
+          report = """# OPcamera Source Migration Record
+
+          ## Pinned source
+
+          - Repository: `mindgrind48-hash/igcam` (read-only)
+          - Selected tree commit: `ae2972b7b0a952d6decfe1f54163963de379e121`
+          - Parent/application commit: `fb68c99d322addaa4d3511eb7f90afd207aa1d3c`
+          - Source PR: [#7](https://github.com/mindgrind48-hash/igcam/pull/7), open and unmerged at selection time.
+          - Source Actions run #27: [52122612707](https://github.com/mindgrind48-hash/igcam/actions/runs/52122612707), workflow conclusion reported failure while its only build job was cancelled.
+          - Source Actions run #28: [52124497176](https://github.com/mindgrind48-hash/igcam/actions/runs/52124497176), queued at selection time on the pinned commit.
+          - The pinned commit changes only the runner from `macos-26` to `macos-26-intel`; it contains the complete round-7 app source.
+
+          ## Migration method
+
+          This workflow checks out the exact source SHA, copies the complete tracked tree without
+          copying the source repository's `.git` directory, then verifies every source-tracked
+          path exists in the destination. It retains source tests, assets, documentation, licenses,
+          StylePortCore source and binary profile resources. There are no source submodules or
+          Git LFS pointer files in the selected tree.
+
+          The destination repository's original `# opcamera` placeholder README was replaced by
+          the project README. The destination's existing `main` history is preserved; this work
+          is on `release/opcamera-full-port-audit`.
+
+          ## Rebranding
+
+          - Xcode project and scheme: `OPcamera`
+          - App bundle ID: `com.mindgrind.opcamera`
+          - Test bundle ID: `com.mindgrind.opcamera.tests`
+          - App display name: `OPcamera`
+          - Legacy `.igcam` file extension and UTI identifiers retained for compatibility.
+          - Internal IGCam subsystem names retained where they are code/API identifiers.
+          - The original source app icon is retained; no replacement art was provided or invented.
+
+          ## Verified source-code fix during migration
+
+          - Replaced Focus Stack's unbounded collection of full-resolution RGBA frames with a checked aggregate 128 MiB source-buffer budget. When the requested stack exceeds that budget, frames are uniformly resized before RGBA conversion; the 12-frame maximum no longer retains twelve full 12MP RGBA arrays.
+          - Added a regression test for two full-resolution 12MP frames, a 12-frame 12MP request, invalid dimensions and invalid frame counts.
+          - Updated the success message to show when memory budgeting downscaled the result.
+          - This bounds the retained source RGBA arrays, not the entire process working set. Encoded input frames, fused output, Core Image/GPU surfaces and PhotoKit may add memory; physical-device memory profiling remains required.
+          ## Validation status
+
+          CI below performs XcodeGen generation, Metal compilation, simulator XCTest, an unsigned
+          device-target Release build, app-bundle validation, IPA packaging and SHA-256 generation.
+          Physical iPhone testing is not performed by this hosted workflow. Do not interpret an
+          unsigned IPA or simulator build as a signed installable release or physical-device test.
+          """
+          (migration_dir / "OPCAMERA_MIGRATION.md").write_text(report, encoding="utf-8")
+
+          # Verify complete path coverage and byte-for-byte preservation of all unmodified files.
+          paths = subprocess.check_output(
+              ["git", "-C", str(source), "ls-tree", "-r", "--name-only", source_sha],
+              text=True
+          ).splitlines()
+          missing = [p for p in paths if not (root / p).is_file()]
+          if missing:
+              raise SystemExit("Missing source files after copy: " + ", ".join(missing))
+          modified = {
+              "README.md",
+              "project.yml",
+              ".github/workflows/ios-build.yml",
+              "AGiPhoneCamera/Panorama/AGPanoramaEngine.swift",
+              "AGiPhoneCamera/App/AppState.swift",
+              "Tests/IGCamTests/IGCamTests.swift",
+          }
+          modified.update(rebranded_test_paths)
+          mismatches = []
+          for p in paths:
+              if p in modified:
+                  continue
+              src_blob = subprocess.check_output(
+                  ["git", "-C", str(source), "rev-parse", f"{source_sha}:{p}"],
+                  text=True
+              ).strip()
+              dst_blob = subprocess.check_output(
+                  ["git", "hash-object", str(root / p)],
+                  text=True
+              ).strip()
+              if src_blob != dst_blob:
+                  mismatches.append(p)
+          if mismatches:
+              raise SystemExit("Source files changed unexpectedly: " + ", ".join(mismatches))
+          print(f"Verified {len(paths)} source-tracked paths; all unmodified files match source Git blob IDs.")
+          print("Destination-only migration files: Documentation/MIGRATION/OPCAMERA_MIGRATION.md and this workflow.")
+          PY
+
+      - name: Commit complete source port to destination branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git diff --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all
+          if ! git diff --cached --quiet; then
+            git commit -m "Port latest IGCam source and rebrand as OPcamera"
+          fi
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          XCODE_26_APP="$(python3 -c 'from pathlib import Path; import re; p=[x for x in Path("/Applications").glob("Xcode_26*.app") if x.is_dir()]; p.sort(key=lambda x: tuple(map(int,re.findall(r"\d+",x.name)))); print(p[-1] if p else "")')"
+          test -n "$XCODE_26_APP" || { echo "ERROR: No Xcode 26.x installation found" >&2; exit 1; }
+          echo "Selecting Xcode: $XCODE_26_APP"
+          sudo xcode-select -s "$XCODE_26_APP/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -version | grep -Eq '^Xcode 26\.' || { echo "ERROR: Xcode 26.x is required" >&2; exit 1; }
+          xcodebuild -showsdks
+
+      - name: Verify Metal shader compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! xcrun -sdk iphonesimulator metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphonesimulator metal --version
+          xcrun -sdk iphonesimulator metal -c -target air64-apple-ios26.0-simulator AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/OPcamera_sim.air
+          xcrun -sdk iphoneos metal -c -target air64-apple-ios26.0 AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/OPcamera_device.air
+
+      - name: Generate OPcamera Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          test -d OPcamera.xcodeproj
+          xcodebuild -list -project OPcamera.xcodeproj
+
+      - name: Run simulator XCTest suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIM_ID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              version = tuple(int(x) for x in re.findall(r"\d+", runtime))
+              for device in devices:
+                  if device.get("isAvailable") and "iPhone" in device.get("name", ""):
+                      name = device["name"]
+                      score = (3 if "17 Pro Max" in name else (2 if "Pro Max" in name else 1), version, name)
+                      candidates.append((score, device["udid"]))
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          candidates.sort(reverse=True)
+          print(candidates[0][1])
+          ')"
+          echo "Simulator UDID: $SIM_ID"
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          mkdir -p build
+          xcodebuild test \
+            -project OPcamera.xcodeproj \
+            -scheme OPcamera \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -configuration Debug \
+            -resultBundlePath build/OPcamera-tests.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > build/test.log 2>&1 || {
+              grep -nE "error:|BUILD FAILED|TEST FAILED|fatal error:|Test Case .* failed|XCTAssert" build/test.log | head -n 120 || true
+              tail -n 120 build/test.log || true
+              exit 65
+            }
+          grep -E "Executed [1-9][0-9]* tests" build/test.log
+          tail -n 40 build/test.log
+
+      - name: Build unsigned device Release app
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project OPcamera.xcodeproj \
+            -scheme OPcamera \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO \
+            > build/release.log 2>&1 || {
+              grep -nE "error:|BUILD FAILED|fatal error:" build/release.log | head -n 120 || true
+              tail -n 120 build/release.log || true
+              exit 65
+            }
+          tail -n 30 build/release.log
+
+      - name: Validate bundle, package unsigned IPA and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/OPcamera.app"
+          test -d "$APP_PATH"
+          file "$APP_PATH/OPcamera"
+          lipo -info "$APP_PATH/OPcamera" | tee /tmp/opcamera-lipo.txt
+          grep -q arm64 /tmp/opcamera-lipo.txt
+          plutil -lint "$APP_PATH/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")" = "com.mindgrind.opcamera"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP_PATH/Info.plist")" = "OPcamera"
+          test -s "$APP_PATH/default.metallib"
+          test -f "$APP_PATH/Profiles/48-12/manifest.json"
+          test -f "$APP_PATH/Profiles/45-15/manifest.json"
+          test -f "$APP_PATH/Profiles/live-photo-video/template.mov"
+          test -f "$APP_PATH/NOTICE.md"
+          test -f "$APP_PATH/LICENSE"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -qry OPcamera.ipa Payload && unzip -t OPcamera.ipa | tail -n 5)
+          (cd dist && shasum -a 256 OPcamera.ipa > OPcamera.ipa.sha256 && shasum -a 256 -c OPcamera.ipa.sha256)
+          XCODE_VER="$(xcodebuild -version | tr '\n' ' ')"
+          SDK_VER="$(xcodebuild -showsdks | grep iphoneos | tail -n 1 | xargs)"
+          APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          SHA_SUM="$(awk '{print $1}' dist/OPcamera.ipa.sha256)"
+          IPA_SIZE="$(wc -c < dist/OPcamera.ipa | xargs)"
+          cat > dist/BUILD_INFO.txt <<EOF
+          Application: OPcamera
+          Bundle ID: com.mindgrind.opcamera
+          Version: ${APP_VER}
+          Commit SHA: ${GITHUB_SHA}
+          Branch: ${GITHUB_REF_NAME}
+          Runner: macos-26-intel
+          Xcode: ${XCODE_VER}
+          iOS SDK: ${SDK_VER}
+          Minimum Deployment Target: iOS 26.0
+          Signing Status: UNSIGNED
+          IPA Size (bytes): ${IPA_SIZE}
+          SHA-256: ${SHA_SUM}
+          Source Commit: ae2972b7b0a952d6decfe1f54163963de379e121
+          EOF
+
+      - name: Upload build, test and migration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opcamera-validation-${{ github.run_number }}
+          path: |
+            dist/OPcamera.ipa
+            dist/OPcamera.ipa.sha256
+            dist/BUILD_INFO.txt
+            build/test.log
+            build/release.log
+            build/OPcamera-tests.xcresult
+          if-no-files-found: ignore
+          retention-days: 90
