@@ -492,7 +492,7 @@ public struct CameraView: View {
                 let rearLenses = camera.capabilityReport.availableLenses.filter { $0.position == .back }
                 if camera.activePosition == .front {
                     // The front camera has one physical lens; these are honest digital crop steps.
-                    ForEach([1.0, 1.2, 1.5, 2.0].filter { $0 <= camera.maxZoomFactor }, id: \.self) { factor in
+                    ForEach([1.0, 1.2, 1.5, 2.0].filter { CGFloat($0) <= camera.maxZoomFactor }, id: \.self) { factor in
                         let isSelected = abs(camera.zoomFactor - CGFloat(factor)) < 0.06
                         Button {
                             guard !captureBusy else { return }
