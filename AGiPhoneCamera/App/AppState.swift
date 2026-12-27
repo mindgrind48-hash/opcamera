@@ -586,7 +586,7 @@ public final class AppState: ObservableObject {
     }
 
     public func switchMode(_ mode: AGCameraMode) {
-        guard mode != selectedMode else { return }
+        guard AGCameraMode.primaryModes.contains(mode), mode != selectedMode else { return }
         guard !isCaptureSessionBusy else {
             showToast("Stop current capture before switching modes.")
             AGHaptics.error()
@@ -904,7 +904,8 @@ public final class AppState: ObservableObject {
             let outputFormat: AGCaptureFormat = (cap.format == .tiff || cap.format == .jpeg) ? cap.format : .heif
             // Round-5 fix: embed depth ONLY when the software Portrait stage did NOT already blur pixels
             // AND geometry was unchanged (no HDR fusion / crop / upscale misalignment!).
-            let portraitStageDidRun = config.portrait.isEnabled && (depthCI != nil || personMask != nil)
+            // Portrait remains Apple's native HEIF depth/matte capture; no software blur is baked here.
+            let portraitStageDidRun = false
             let geometryChanged = (hdrFusedCI != nil) || cropNeedsSoftware || didUpscaleFront
             let embedDepthOnOutput = !portraitStageDidRun && !geometryChanged
             guard let finalCG = renderer.renderToCGImage(finalCI),
