@@ -364,7 +364,7 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(s.videoColorProfile, .sdr)
         XCTAssertTrue(s.videoStabilizationEnabled)
         XCTAssertFalse(s.applyEffectsToVideo)
-        XCTAssertEqual(s.controlPanelPlacement, .bottom)
+        XCTAssertEqual(s.controlPanelPlacement, .top)
         XCTAssertFalse(s.recordToExternalStorage)
         XCTAssertNil(s.externalStoragePath)
         XCTAssertNil(s.externalStorageBookmark)
@@ -386,40 +386,44 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(pro, .photo)
     }
 
-    func testImageDimensionsRespectsEXIFRotation() {
+    func testEncodeImageNormalizesEXIFAndTIFFOrientationForRenderedPixels() throws {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(data: nil, width: 40, height: 20, bitsPerComponent: 8, bytesPerRow: 160, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
               let cg = ctx.makeImage() else {
             return XCTFail("Failed creating synthetic CGImage")
         }
-        // Orientation 6 rotates 40x20 landscape pixels into 20x40 portrait
-        let rotatedData = AGCaptureEngine.encodeImage(cg, as: .jpeg, metadata: [kCGImagePropertyOrientation as String: 6])!
-        let dims = AGCaptureEngine.imageDimensions(from: rotatedData)
-        XCTAssertEqual(dims?.width, 20)
-        XCTAssertEqual(dims?.height, 40)
+        // encodeImage receives an already-oriented CGImage, so metadata must not rotate it again.
+        let metadata: [String: Any] = [
+            kCGImagePropertyOrientation as String: 6,
+            kCGImagePropertyTIFFDictionary as String: [kCGImagePropertyTIFFOrientation as String: 6]
+        ]
+        let encoded = try XCTUnwrap(AGCaptureEngine.encodeImage(cg, as: .jpeg, metadata: metadata))
+        let dimensions = try XCTUnwrap(AGCaptureEngine.imageDimensions(from: encoded))
+        XCTAssertEqual(dimensions.width, 40)
+        XCTAssertEqual(dimensions.height, 20)
 
-        // Orientation 1 preserves 40x20
-        let normalData = AGCaptureEngine.encodeImage(cg, as: .jpeg, metadata: [kCGImagePropertyOrientation as String: 1])!
-        let normalDims = AGCaptureEngine.imageDimensions(from: normalData)
-        XCTAssertEqual(normalDims?.width, 40)
-        XCTAssertEqual(normalDims?.height, 20)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(encoded as CFData, nil))
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        XCTAssertEqual((properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue, 1)
+        let tiff = try XCTUnwrap(properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any])
+        XCTAssertEqual((tiff[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue, 1)
     }
 
-    func testPortraitRequiresSoftwareRenderWhenCustomizingApertureOrLighting() {
-        var p = AGPortraitSettings()
-        p.isEnabled = true
-        XCTAssertFalse(AGPortraitEngine.requiresSoftwareRender(for: p), "Default portrait keeps native unbaked HEIC for Apple Photos depth slider")
+    func testPortraitSettingsNeverForceSoftwareBlurOverNativeDepthCapture() {
+        var settings = AGPortraitSettings()
+        settings.isEnabled = true
+        XCTAssertFalse(AGPortraitEngine.requiresSoftwareRender(for: settings))
 
-        p.simulatedFStop = 1.4
-        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+        settings.simulatedFStop = 1.4
+        XCTAssertFalse(AGPortraitEngine.requiresSoftwareRender(for: settings), "Keep native depth/ƒ editing in Apple Photos")
 
-        p.simulatedFStop = 2.8
-        p.lightPreset = .contour
-        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+        settings.simulatedFStop = 2.8
+        settings.lightPreset = .contour
+        XCTAssertFalse(AGPortraitEngine.requiresSoftwareRender(for: settings), "Do not bake fake Portrait lighting into source pixels")
 
-        p.lightPreset = .none
-        p.showDepthMap = true
-        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+        settings.lightPreset = .none
+        settings.showDepthMap = true
+        XCTAssertFalse(AGPortraitEngine.requiresSoftwareRender(for: settings), "Depth-map inspection is an overlay, not a blur stage")
     }
 
     // MARK: - Round 7 Regression Tests
