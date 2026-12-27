@@ -996,11 +996,17 @@ public final class AppState: ObservableObject {
                     self.showToast("Focus stacking needs at least 2 sharp frames.")
                     return
                 }
-                let encoded = await Task.detached(priority: .userInitiated) { [panoramaEngine = self.panoramaEngine, renderer = self.renderer] () -> (data: Data, count: Int)? in
+                let encoded = await Task.detached(priority: .userInitiated) { [panoramaEngine = self.panoramaEngine, renderer = self.renderer] () -> (data: Data, count: Int, downscaled: Bool, width: Int, height: Int)? in
                     guard let stacked = panoramaEngine.focusStack(ciFrames),
                           let cg = renderer.renderToCGImage(stacked.image),
                           let data = AGCaptureEngine.encodeImage(cg, as: .heif) else { return nil }
-                    return (data, stacked.sourceFrameCount)
+                    return (
+                        data,
+                        stacked.sourceFrameCount,
+                        stacked.wasDownscaledForMemoryBudget,
+                        stacked.outputWidth,
+                        stacked.outputHeight
+                    )
                 }.value
                 guard let encoded else {
                     self.showToast("Focus stacking failed.")
@@ -1018,7 +1024,10 @@ public final class AppState: ObservableObject {
                     groupLabel: "Focus Stack (\(encoded.count))"
                 )
                 let vaultSuffix = self.vaultStatusSuffix(for: saved, separator: " · ", wrapParens: false)
-                self.showToast("Focus stack saved (\(encoded.count) frames)\(vaultSuffix)")
+                let memoryNote = encoded.downscaled
+                    ? " · memory-safe output \(encoded.width)×\(encoded.height)"
+                    : ""
+                self.showToast("Focus stack saved (\(encoded.count) frames)\(memoryNote)\(vaultSuffix)")
                 AGHaptics.success()
             } catch is CancellationError {
                 self.showToast("Focus stack cancelled · AF restored")
