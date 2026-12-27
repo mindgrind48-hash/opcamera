@@ -161,10 +161,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     private var isConfigured = false
     private var isSuspendedForOverlay = false
     private var activeDepthEnabled = false
+    private var requestedLensID: String?
     private let histogramAnalyzer = AGMonitoringAnalyzer(binCount: 64)
     private var telemetryObservers: [NSKeyValueObservation] = []
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObserver: NSKeyValueObservation?
+    private var previewRotationObserver: NSKeyValueObservation?
     private var smartFramingObserver: NSKeyValueObservation?
     private weak var smartFramingDevice: AVCaptureDevice?
     private var smartFramingEnabledPreference: Bool = false
@@ -203,6 +205,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         sessionObservers.removeAll()
         callbacks.clearAll()
         rotationObserver?.invalidate()
+        previewRotationObserver?.invalidate()
         smartFramingObserver?.invalidate()
         telemetryObservers.removeAll()
     }
@@ -455,15 +458,16 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self, self.activeDepthEnabled != enabled else { return }
             self.activeDepthEnabled = enabled
-            if let conn = self.depthDataOutput.connection(with: .depthData) {
-                conn.isEnabled = enabled
-            }
+            // Depth mode changes the logical camera and active format, not just the stream connection.
+            guard let device = self.currentDevice else { return }
+            self.configureSessionLocked(position: device.position, lensID: self.requestedLensID)
         }
     }
 
     // MARK: Session Configuration (Serial Queue Only)
 
     private func configureSessionLocked(position: AVCaptureDevice.Position, lensID: String?) {
+        requestedLensID = lensID
         session.beginConfiguration()
         var setupSucceeded = false
         defer {
@@ -516,30 +520,21 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         // Outputs
         if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
             session.addOutput(photoOutput)
-            photoOutput.maxPhotoQualityPrioritization = .quality
-            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
-            photoOutput.isLivePhotoCaptureEnabled = photoOutput.isLivePhotoCaptureSupported
-            photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
-            photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
-            // Round-5 fix: keep deferred photo delivery OFF until didFinishCapturingDeferredPhotoProxy is implemented
-            // so Quality/48MP captures always deliver complete image data via didFinishProcessingPhoto.
-            photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
-            photoOutput.isResponsiveCaptureEnabled = photoOutput.isResponsiveCaptureSupported
-            photoOutput.isFastCapturePrioritizationEnabled = photoOutput.isFastCapturePrioritizationSupported
-            let mattes = photoOutput.availableSemanticSegmentationMatteTypes
-            if !mattes.isEmpty {
-                photoOutput.enabledSemanticSegmentationMatteTypes = mattes
-            }
-        } else {
-            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
-            photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
-            photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
-            photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
-            let mattes = photoOutput.availableSemanticSegmentationMatteTypes
-            if !mattes.isEmpty {
-                photoOutput.enabledSemanticSegmentationMatteTypes = mattes
-            }
         }
+        photoOutput.maxPhotoQualityPrioritization = .quality
+        photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
+        photoOutput.isLivePhotoCaptureEnabled = photoOutput.isLivePhotoCaptureSupported
+        // Enable auxiliary data only when the active camera/format has a compatible depth format.
+        let canDeliverDepth = activeDepthEnabled && photoOutput.isDepthDataDeliverySupported
+        photoOutput.isDepthDataDeliveryEnabled = canDeliverDepth
+        let canDeliverPortraitMatte = canDeliverDepth && photoOutput.isPortraitEffectsMatteDeliverySupported
+        photoOutput.isPortraitEffectsMatteDeliveryEnabled = canDeliverPortraitMatte
+        photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
+        photoOutput.isResponsiveCaptureEnabled = photoOutput.isResponsiveCaptureSupported
+        photoOutput.isFastCapturePrioritizationEnabled = photoOutput.isFastCapturePrioritizationSupported
+        photoOutput.enabledSemanticSegmentationMatteTypes = canDeliverPortraitMatte
+            ? photoOutput.availableSemanticSegmentationMatteTypes
+            : []
 
         if !session.outputs.contains(videoDataOutput), session.canAddOutput(videoDataOutput) {
             session.addOutput(videoDataOutput)
@@ -553,7 +548,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             audioDataOutput.setSampleBufferDelegate(self, queue: videoDataQueue)
         }
 
-        if device.formats.contains(where: { !$0.supportedDepthDataFormats.isEmpty }) {
+        if !device.activeFormat.supportedDepthDataFormats.isEmpty {
             if !session.outputs.contains(depthDataOutput), session.canAddOutput(depthDataOutput) {
                 session.addOutput(depthDataOutput)
                 depthDataOutput.isFilteringEnabled = true
@@ -585,7 +580,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             configureCameraControls(for: device)
         }
 
-        let maxDim = AGCapabilityManager.maxPhotoDimensions(for: device)
+        let maxDim = AGCapabilityManager.activeFormatMaxPhotoDimensions(for: device)
         if maxDim.width > 0 {
             photoOutput.maxPhotoDimensions = maxDim
         }
@@ -600,57 +595,59 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     }
 
     private func selectHighestResolutionPhotoFormatLocked(for device: AVCaptureDevice) {
+        let depthFormats = device.formats.filter { !$0.supportedDepthDataFormats.isEmpty }
+        let candidates = activeDepthEnabled && !depthFormats.isEmpty ? depthFormats : device.formats
         var bestFormat: AVCaptureDevice.Format?
-        var bestPixels: Int64 = 0
+        var bestPhotoPixels: Int64 = 0
         var bestVideoPixels: Int64 = 0
         var bestHasDynamicRatio = false
-
-        for fmt in device.formats {
-            let maxDim = fmt.supportedMaxPhotoDimensions.max {
+        for format in candidates {
+            let maxDim = format.supportedMaxPhotoDimensions.max {
                 Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
             }
             let photoPixels = Int64(maxDim?.width ?? 0) * Int64(maxDim?.height ?? 0)
-            let vDims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-            let videoPixels = Int64(vDims.width) * Int64(vDims.height)
-
-            var hasDyn = false
-            if #available(iOS 26.0, *) {
-                hasDyn = !fmt.supportedDynamicAspectRatios.isEmpty
-            }
-
-            // Prefer formats that support the highest photo MP; break ties by dynamic aspect ratio (square sensor)
-            // then video preview resolution so the live viewfinder stays crisp and uncropped.
-            let isBetter: Bool
-            if photoPixels != bestPixels {
-                isBetter = photoPixels > bestPixels
-            } else if hasDyn != bestHasDynamicRatio {
-                isBetter = hasDyn
-            } else {
-                isBetter = videoPixels > bestVideoPixels
-            }
-
-            if isBetter {
-                bestFormat = fmt
-                bestPixels = photoPixels
+            let videoDim = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let videoPixels = Int64(videoDim.width) * Int64(videoDim.height)
+            var hasDynamicRatio = false
+            if #available(iOS 26.0, *) { hasDynamicRatio = !format.supportedDynamicAspectRatios.isEmpty }
+            let better: Bool
+            if photoPixels != bestPhotoPixels { better = photoPixels > bestPhotoPixels }
+            else if hasDynamicRatio != bestHasDynamicRatio { better = hasDynamicRatio }
+            else { better = videoPixels > bestVideoPixels }
+            if better {
+                bestFormat = format
+                bestPhotoPixels = photoPixels
                 bestVideoPixels = videoPixels
-                bestHasDynamicRatio = hasDyn
+                bestHasDynamicRatio = hasDynamicRatio
             }
         }
-
-        if let bestFormat {
-            do {
-                try device.lockForConfiguration()
-                device.activeFormat = bestFormat
-                device.unlockForConfiguration()
-            } catch {
-                AGLogger.camera.error("Unable to apply max photo format: \(error.localizedDescription)")
+        guard let bestFormat else { return }
+        let depthFormat = activeDepthEnabled
+            ? bestFormat.supportedDepthDataFormats.max {
+                let x = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
+                let y = CMVideoFormatDescriptionGetDimensions($1.formatDescription)
+                return Int64(x.width) * Int64(x.height) < Int64(y.width) * Int64(y.height)
             }
+            : nil
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = bestFormat
+            // activeDepthDataFormat must come from this active format's compatible list.
+            device.activeDepthDataFormat = depthFormat
+            device.unlockForConfiguration()
+            if activeDepthEnabled && depthFormat == nil {
+                AGLogger.camera.warning("Depth requested, but no compatible format is available on \\(device.localizedName).")
+            }
+        } catch {
+            AGLogger.camera.error("Unable to apply max/depth-capable photo format: \\(error.localizedDescription)")
         }
     }
 
     private func configureRotationCoordinatorLocked(for device: AVCaptureDevice, position: AVCaptureDevice.Position) {
         rotationObserver?.invalidate()
         rotationObserver = nil
+        previewRotationObserver?.invalidate()
+        previewRotationObserver = nil
 
         let preview = attachedPreviewLayer
         let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: preview)
@@ -706,6 +703,18 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 if let dev = self.currentDevice {
                     self.publishDeviceMetadata(dev)
                 }
+            }
+        }
+        // Preview and capture angles differ because preview correction accounts for layer placement.
+        // Apple delivers preview-angle KVO updates on the main queue.
+        previewRotationObserver = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] _, change in
+            guard let self, let angle = change.newValue,
+                  let connection = self.attachedPreviewLayer?.connection else { return }
+            if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+            let mirror = (position == .front) && self.currentMirrorFrontPreference
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = mirror
             }
         }
     }
@@ -882,14 +891,43 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         if let lensID {
             let cleanID = lensID.replacingOccurrences(of: "_2x_crop", with: "").replacingOccurrences(of: "_8x_crop", with: "")
             if let exact = AVCaptureDevice(uniqueID: cleanID) {
-                return exact
+                if !activeDepthEnabled || deviceSupportsDepthCapture(exact) { return exact }
+                AGLogger.camera.warning("Selected lens has no depth format; switching to a logical depth-capable camera for Portrait.")
             }
         }
+        if activeDepthEnabled, let depthDevice = preferredDepthDevice(position: position) { return depthDevice }
         if position == .front {
             return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
                 ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
         }
         return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    private func deviceSupportsDepthCapture(_ device: AVCaptureDevice) -> Bool {
+        device.formats.contains { !$0.supportedDepthDataFormats.isEmpty }
+    }
+
+    private func preferredDepthDevice(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        if position == .front {
+            let trueDepth = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+            if let trueDepth, deviceSupportsDepthCapture(trueDepth) { return trueDepth }
+            let discovery = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.builtInTrueDepthCamera, .builtInWideAngleCamera],
+                mediaType: .video,
+                position: .front
+            )
+            return discovery.devices.first(where: deviceSupportsDepthCapture)
+        }
+        let preferredTypes: [AVCaptureDevice.DeviceType] = [
+            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInLiDARDepthCamera
+        ]
+        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: preferredTypes, mediaType: .video, position: .back)
+        for type in preferredTypes {
+            if let device = discovery.devices.first(where: { $0.deviceType == type && deviceSupportsDepthCapture($0) }) {
+                return device
+            }
+        }
+        return nil
     }
 
     private func observeDeviceTelemetry(_ device: AVCaptureDevice) {
@@ -1100,7 +1138,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             guard let self, let device = self.currentDevice else { return }
             self.session.beginConfiguration()
             self.selectHighestResolutionPhotoFormatLocked(for: device)
-            let maxDim = AGCapabilityManager.maxPhotoDimensions(for: device)
+            let maxDim = AGCapabilityManager.activeFormatMaxPhotoDimensions(for: device)
             if maxDim.width > 0 {
                 self.photoOutput.maxPhotoDimensions = maxDim
             }
@@ -1394,6 +1432,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         let prefer10Bit = (profile != .sdr)
         self.session.beginConfiguration()
         defer { self.session.commitConfiguration() }
+        // This path explicitly selects activeColorSpace below; prevent automatic wide-color overrides.
+        self.session.automaticallyConfiguresCaptureDeviceForWideColor = false
 
         // Compute actually supported FPS values for this camera + resolution + color profile
         // checking BOTH minFrameRate and maxFrameRate (so a 30-60fps format is NOT misreported as supporting 24fps!).
@@ -1439,6 +1479,10 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             do {
                 try device.lockForConfiguration()
                 device.activeFormat = fmt
+                let photoDimensions = AGCapabilityManager.activeFormatMaxPhotoDimensions(for: device)
+                if photoDimensions.width > 0 && photoDimensions.height > 0 {
+                    self.photoOutput.maxPhotoDimensions = photoDimensions
+                }
                 let targetDuration = CMTime(value: 1, timescale: CMTimeScale(max(24, fps)))
                 device.activeVideoMinFrameDuration = targetDuration
                 device.activeVideoMaxFrameDuration = targetDuration
