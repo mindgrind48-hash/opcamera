@@ -1,5 +1,5 @@
 import XCTest
-@testable import igcam
+@testable import OPcamera
 
 final class AGCaptureConfigTests: XCTestCase {
     func testBracketEVOffsetsAreSymmetric() {
