@@ -475,7 +475,7 @@ public struct CameraView: View {
                     appState.showToast(settings.autoUnlockStyles3OnSave ? "Styles 3 Photos Unlock: ON" : "Styles 3 Photos Unlock: OFF")
                     AGHaptics.softTap()
                 } label: {
-                    Label("S3", systemImage: "sparkles")
+                    Label("S3 Auto", systemImage: "sparkles")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(settings.autoUnlockStyles3OnSave ? .black : AGTheme.bone)
                         .padding(.horizontal, 10).padding(.vertical, 7)
