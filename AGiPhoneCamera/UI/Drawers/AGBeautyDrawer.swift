@@ -45,7 +45,7 @@ public struct AGBeautyDrawer: View {
                 }
             }
 
-            // GCam Face Retouching quick presets (Off / Natural / Smooth)
+            // Retouch choices: custom processing or native Apple Photos Soft Skin.
             HStack(spacing: 8) {
                 Text("Retouch")
                     .font(AGTheme.readoutFont(size: 11, weight: .bold))
@@ -55,6 +55,7 @@ public struct AGBeautyDrawer: View {
                     Button {
                         AGHaptics.detent()
                         settings.applyFaceRetouchPreset(preset)
+                        appState.syncSubsystemPowerStates()
                     } label: {
                         Text(preset.rawValue)
                             .font(.system(size: 12, weight: .semibold))
