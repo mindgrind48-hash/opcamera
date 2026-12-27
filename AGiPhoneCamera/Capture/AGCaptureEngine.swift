@@ -139,24 +139,29 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
             settings.maxPhotoDimensions = ceiling
         }
 
-        // Quality prioritization
-        settings.photoQualityPrioritization = zeroShutterLag && !format.isRAW ? .speed : photoOutput.maxPhotoQualityPrioritization
+        // Bayer RAW doesn't benefit from the processed-photo fusion path; prioritize delivery speed.
+        // Processed HEIF and ProRAW retain the configured quality preference.
+        if resolvedFormat == .bayerRAW {
+            settings.photoQualityPrioritization = .speed
+        } else {
+            settings.photoQualityPrioritization = zeroShutterLag && !format.isRAW ? .speed : photoOutput.maxPhotoQualityPrioritization
+        }
 
-        // Depth, PortraitEffectsMatte & semantic mattes (critical for native Apple Photos Depth/ƒ slider & Styles 3!)
-        // Never request semantic/portrait mattes on RAW/JPEG settings to avoid AVFoundation exceptions.
+        // AVFoundation validates these settings when capturePhoto is invoked. Request semantic
+        // segmentation only when both depth and Portrait Effects Matte delivery are enabled.
         let allowMattes = !resolvedFormat.isRAW && resolvedFormat != .jpeg
-        if allowMattes && (enableDepth || embedSemanticMattes) {
-            if enableDepth && photoOutput.isDepthDataDeliverySupported && photoOutput.isDepthDataDeliveryEnabled {
-                settings.isDepthDataDeliveryEnabled = true
-                settings.embedsDepthDataInPhoto = true
-            }
-            if enableDepth && photoOutput.isPortraitEffectsMatteDeliverySupported && photoOutput.isPortraitEffectsMatteDeliveryEnabled {
+        let canDeliverDepth = photoOutput.isDepthDataDeliverySupported && photoOutput.isDepthDataDeliveryEnabled
+        let canDeliverPortraitMatte = canDeliverDepth && photoOutput.isPortraitEffectsMatteDeliverySupported && photoOutput.isPortraitEffectsMatteDeliveryEnabled
+        if allowMattes && (enableDepth || embedSemanticMattes) && canDeliverDepth {
+            settings.isDepthDataDeliveryEnabled = true
+            settings.embedsDepthDataInPhoto = enableDepth
+            if canDeliverPortraitMatte {
                 settings.isPortraitEffectsMatteDeliveryEnabled = true
-                settings.embedsPortraitEffectsMatteInPhoto = true
-            }
-            let mattes = photoOutput.enabledSemanticSegmentationMatteTypes
-            if !mattes.isEmpty {
-                settings.enabledSemanticSegmentationMatteTypes = mattes
+                settings.embedsPortraitEffectsMatteInPhoto = enableDepth
+                let mattes = photoOutput.enabledSemanticSegmentationMatteTypes
+                if !mattes.isEmpty {
+                    settings.enabledSemanticSegmentationMatteTypes = mattes
+                }
             }
         }
 
@@ -357,6 +362,9 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         // Rendered CGImage pixels are already orientation-normalized by the CI pipeline.
         // Do not carry the source EXIF rotation forward or Photos will rotate them again.
         props[kCGImagePropertyOrientation as String] = 1
+        var tiffProperties = (props[kCGImagePropertyTIFFDictionary as String] as? [String: Any]) ?? [:]
+        tiffProperties[kCGImagePropertyTIFFOrientation as String] = 1
+        props[kCGImagePropertyTIFFDictionary as String] = tiffProperties
         if format == .jpeg || format == .heif {
             props[kCGImageDestinationLossyCompressionQuality as String] = AGMath.clamp(quality, min: 0.4, max: 1.0)
         }
@@ -439,27 +447,45 @@ private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelega
         self.completion = completion
     }
 
+    private func orientedMatteImage(_ pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CIImage {
+        let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(forExifOrientation: Int32(orientation.rawValue))
+        let extent = oriented.extent
+        return oriented.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error {
             finish(.failure(error))
             return
         }
-        metadata = photo.metadata
-        depthData = photo.depthData
-        portraitEffectsMatte = photo.portraitEffectsMatte
-        if let pm = photo.portraitEffectsMatte {
-            portraitMatteCI = CIImage(cvPixelBuffer: pm.mattingImage)
+
+        // RAW+HEIF invokes this callback for each resource. The RAW half can arrive after the
+        // processed half and has no depth/mattes, so do not overwrite good data with nil values.
+        if !photo.metadata.isEmpty && (!photo.isRawPhoto || metadata.isEmpty) {
+            metadata = photo.metadata
         }
-        if let sm = photo.semanticSegmentationMatte(for: .skin) {
-            skinMatte = CIImage(cvPixelBuffer: sm.mattingImage)
-        }
-        if let hm = photo.semanticSegmentationMatte(for: .hair) {
-            hairMatte = CIImage(cvPixelBuffer: hm.mattingImage)
-        }
+        let rawOrientation = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
+        let exifOrientation = CGImagePropertyOrientation(rawValue: rawOrientation) ?? .up
+
         if photo.isRawPhoto {
-            rawData = photo.fileDataRepresentation()
-        } else {
-            processedData = photo.fileDataRepresentation()
+            rawData = photo.fileDataRepresentation() ?? rawData
+            return
+        }
+
+        processedData = photo.fileDataRepresentation() ?? processedData
+        if let rawDepth = photo.depthData {
+            depthData = rawDepth.applyingExifOrientation(exifOrientation)
+        }
+        if let rawPortraitMatte = photo.portraitEffectsMatte {
+            let orientedMatte = rawPortraitMatte.applyingExifOrientation(exifOrientation)
+            portraitEffectsMatte = orientedMatte
+            portraitMatteCI = CIImage(cvPixelBuffer: orientedMatte.mattingImage)
+        }
+        if let rawSkin = photo.semanticSegmentationMatte(for: .skin) {
+            skinMatte = orientedMatteImage(rawSkin.mattingImage, orientation: exifOrientation)
+        }
+        if let rawHair = photo.semanticSegmentationMatte(for: .hair) {
+            hairMatte = orientedMatteImage(rawHair.mattingImage, orientation: exifOrientation)
         }
     }
 
