@@ -39,7 +39,7 @@ GitHub Actions is defined in [.github/workflows/ios-build.yml](.github/workflows
 
 ## Feature documentation
 
-See [Feature Inventory](Documentation/ARCHITECTURE/FEATURE_INVENTORY.md), [Architecture](Documentation/ARCHITECTURE/ARCHITECTURE.md), [Apple Hardware Compatibility](RESEARCH/APPLE_HARDWARE_COMPATIBILITY.md), and [Testing Notes](Documentation/TESTING/IMAGE_QUALITY_REPORT.md). Documented or visible features are not proof of physical-device validation; check CI results and the manual test checklist before release.
+For the required physical checks, use the [iPhone 17 Pro Max Test Checklist](Documentation/MIGRATION/IPHONE_17_PRO_MAX_TEST_CHECKLIST.md).\n\nSee [Feature Inventory](Documentation/ARCHITECTURE/FEATURE_INVENTORY.md), [Architecture](Documentation/ARCHITECTURE/ARCHITECTURE.md), [Apple Hardware Compatibility](RESEARCH/APPLE_HARDWARE_COMPATIBILITY.md), and [Testing Notes](Documentation/TESTING/IMAGE_QUALITY_REPORT.md). Documented or visible features are not proof of physical-device validation; check CI results and the manual test checklist before release.
 
 ## Third-party notices
 
