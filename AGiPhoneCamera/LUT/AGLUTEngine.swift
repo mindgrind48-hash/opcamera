@@ -259,6 +259,9 @@ public final class AGLUTEngine: @unchecked Sendable {
         if t >= 0.995 { return graded }
         guard let alphaMat = CIFilter(name: "CIColorMatrix") else { return graded }
         alphaMat.setValue(graded, forKey: kCIInputImageKey)
+        alphaMat.setValue(CIVector(x: CGFloat(t), y: 0, z: 0, w: 0), forKey: "inputRVector")
+        alphaMat.setValue(CIVector(x: 0, y: CGFloat(t), z: 0, w: 0), forKey: "inputGVector")
+        alphaMat.setValue(CIVector(x: 0, y: 0, z: CGFloat(t), w: 0), forKey: "inputBVector")
         alphaMat.setValue(CIVector(x: 0, y: 0, z: 0, w: CGFloat(t)), forKey: "inputAVector")
         guard let blended = alphaMat.outputImage,
               let comp = CIFilter(name: "CISourceOverCompositing") else { return graded }
