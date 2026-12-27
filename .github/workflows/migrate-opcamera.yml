@@ -1,0 +1,402 @@
+name: Bootstrap OPcamera from pinned IGCam source
+
+on:
+  push:
+    branches:
+      - release/opcamera-full-port-audit
+    paths:
+      - .github/workflows/migrate-opcamera.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: opcamera-bootstrap-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  migrate-build-test:
+    name: Migrate, rebrand, build and test OPcamera
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Checkout destination branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Fetch and verify the pinned source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_REPO="https://github.com/mindgrind48-hash/igcam.git"
+          SOURCE_SHA="ae2972b7b0a952d6decfe1f54163963de379e121"
+          git clone --quiet "$SOURCE_REPO" /tmp/igcam-source
+          git -C /tmp/igcam-source checkout --quiet --detach "$SOURCE_SHA"
+          ACTUAL_SHA="$(git -C /tmp/igcam-source rev-parse HEAD)"
+          test "$ACTUAL_SHA" = "$SOURCE_SHA"
+          echo "Verified source commit: $ACTUAL_SHA"
+          git -C /tmp/igcam-source show -s --format='%H%n%P%n%s%n%ci' HEAD
+
+      - name: Copy complete source tree and rebrand
+        shell: bash
+        run: |
+          set -euo pipefail
+          rsync -a --exclude='.git/' /tmp/igcam-source/ ./
+          python3 <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          source = Path("/tmp/igcam-source")
+          root = Path(".")
+          source_sha = "ae2972b7b0a952d6decfe1f54163963de379e121"
+
+          # Rebrand XcodeGen targets, scheme, bundle IDs and user-facing metadata.
+          project_path = root / "project.yml"
+          project = project_path.read_text(encoding="utf-8")
+          replacements = [
+              ("name: igcam\n", "name: OPcamera\n"),
+              ("  igcam:\n", "  OPcamera:\n"),
+              ("  igcamTests:\n", "  OPcameraTests:\n"),
+              ("PRODUCT_NAME: igcam", "PRODUCT_NAME: OPcamera"),
+              ("PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam.tests",
+               "PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera.tests"),
+              ("PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam\n",
+               "PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera\n"),
+              ('CFBundleDisplayName: "igcam"', 'CFBundleDisplayName: "OPcamera"'),
+              ('CFBundleName: "igcam"', 'CFBundleName: "OPcamera"'),
+              ("igcam uses", "OPcamera uses"),
+              ("$(BUILT_PRODUCTS_DIR)/igcam.app/igcam",
+               "$(BUILT_PRODUCTS_DIR)/OPcamera.app/OPcamera"),
+              ("- target: igcam\n", "- target: OPcamera\n"),
+              ("        igcamTests: [test]", "        OPcameraTests: [test]"),
+              ("        - igcamTests", "        - OPcameraTests"),
+          ]
+          for old, new in replacements:
+              if old not in project:
+                  raise SystemExit(f"Expected project.yml identity token missing: {old!r}")
+              project = project.replace(old, new)
+          if "  igcam:" in project or "igcamTests" in project:
+              raise SystemExit("Old Xcode target/scheme names remain in project.yml")
+          if "com.mindgrind.igcam.tests" in project or (
+              "PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam" in project
+          ):
+              raise SystemExit("Old app/test bundle identifier remains in project.yml")
+          project_path.write_text(project, encoding="utf-8")
+
+          # Rebrand the copied CI workflow while preserving its build/test/package logic.
+          workflow_path = root / ".github/workflows/ios-build.yml"
+          workflow = workflow_path.read_text(encoding="utf-8")
+          workflow = workflow.replace("igcam", "OPcamera")
+          workflow = workflow.replace("com.mindgrind.OPcamera", "com.mindgrind.opcamera")
+          workflow = workflow.replace(
+              "Runner: macos-26 (Apple Silicon arm64)",
+              "Runner: macos-26 (GitHub-hosted macOS 26)"
+          )
+          workflow_path.write_text(workflow, encoding="utf-8")
+
+          # Preserve the original feature documentation in Documentation/ while creating
+          # an OPcamera-specific front page that does not overstate feature validation.
+          readme = """# OPcamera
+
+          OPcamera is the rebranded continuation of the IGCam iOS camera project. It is a native
+          Swift/SwiftUI application built with AVFoundation, Core Image, Metal, Vision and the
+          vendored StylePortCore implementation.
+
+          ## Source and migration
+
+          - Source repository: https://github.com/mindgrind48-hash/igcam (read-only during this migration)
+          - Pinned source commit: `ae2972b7b0a952d6decfe1f54163963de379e121`
+          - Application source baseline: `fb68c99d322addaa4d3511eb7f90afd207aa1d3c`
+          - Destination repository: https://github.com/mindgrind48-hash/opcamera
+          - Migration record: [Documentation/MIGRATION/OPCAMERA_MIGRATION.md](Documentation/MIGRATION/OPCAMERA_MIGRATION.md)
+
+          The pinned source commit is the newest relevant source head inspected. Its only change
+          relative to the round-7 application commit is the GitHub Actions runner selection. The
+          app source itself is the full round-7 tree; this repository preserves all tracked source,
+          tests, assets, research, licences and vendored binary resources from that commit.
+
+          ## Build
+
+          Requirements: Xcode 26 or newer with an iOS 26 SDK, and XcodeGen.
+
+          ```sh
+          xcodegen generate --spec project.yml
+          xcodebuild test -project OPcamera.xcodeproj -scheme OPcamera \
+            -destination 'platform=iOS Simulator,name=iPhone 17 Pro Max'
+          xcodebuild build -project OPcamera.xcodeproj -scheme OPcamera \
+            -configuration Release -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
+          ```
+
+          GitHub Actions is defined in [ios-build.yml](.github/workflows/ios-build.yml). CI produces
+          an unsigned IPA when the hosted Xcode runner supports the requested SDK and simulator.
+          An unsigned IPA is not installable until it is signed with the user's own Apple signing
+          credentials.
+
+          ## Identity and compatibility
+
+          - App display name: **OPcamera**
+          - Bundle identifier: `com.mindgrind.opcamera`
+          - Test bundle identifier: `com.mindgrind.opcamera.tests`
+          - The legacy `.igcam` preset extension and its Uniform Type Identifiers are retained
+            intentionally so existing preset files remain interoperable.
+          - Internal Swift module/type names and the IGCam feature subsystem names are retained
+            where renaming them would add risk without changing user-visible identity.
+
+          ## Feature documentation
+
+          See [Feature Inventory](Documentation/ARCHITECTURE/FEATURE_INVENTORY.md),
+          [Architecture](Documentation/ARCHITECTURE/ARCHITECTURE.md),
+          [Apple Hardware Compatibility](RESEARCH/APPLE_HARDWARE_COMPATIBILITY.md), and
+          [Testing Notes](Documentation/TESTING/IMAGE_QUALITY_REPORT.md). A documented or visible
+          feature is not proof of physical-device validation; check the migration report and CI
+          results for the exact validation evidence.
+
+          ## Third-party notices
+
+          The StylePortCore code and resources remain in `Vendor/StylePortCore`. Preserve the
+          bundled [LICENSE](Vendor/StylePortCore/LICENSE) and [NOTICE](NOTICE.md) when distributing.
+          """
+          (root / "README.md").write_text(readme, encoding="utf-8")
+
+          migration_dir = root / "Documentation/MIGRATION"
+          migration_dir.mkdir(parents=True, exist_ok=True)
+          report = """# OPcamera Source Migration Record
+
+          ## Pinned source
+
+          - Repository: `mindgrind48-hash/igcam` (read-only)
+          - Selected tree commit: `ae2972b7b0a952d6decfe1f54163963de379e121`
+          - Parent/application commit: `fb68c99d322addaa4d3511eb7f90afd207aa1d3c`
+          - Source PR: [#7](https://github.com/mindgrind48-hash/igcam/pull/7), open and unmerged at selection time.
+          - Source Actions run #27: [52122612707](https://github.com/mindgrind48-hash/igcam/actions/runs/52122612707), workflow conclusion reported failure while its only build job was cancelled.
+          - Source Actions run #28: [52124497176](https://github.com/mindgrind48-hash/igcam/actions/runs/52124497176), queued at selection time on the pinned commit.
+          - The pinned commit changes only the runner from `macos-26` to `macos-26-intel`; it contains the complete round-7 app source.
+
+          ## Migration method
+
+          This workflow checks out the exact source SHA, copies the complete tracked tree without
+          copying the source repository's `.git` directory, then verifies every source-tracked
+          path exists in the destination. It retains source tests, assets, documentation, licenses,
+          StylePortCore source and binary profile resources. There are no source submodules or
+          Git LFS pointer files in the selected tree.
+
+          The destination repository's original `# opcamera` placeholder README was replaced by
+          the project README. The destination's existing `main` history is preserved; this work
+          is on `release/opcamera-full-port-audit`.
+
+          ## Rebranding
+
+          - Xcode project and scheme: `OPcamera`
+          - App bundle ID: `com.mindgrind.opcamera`
+          - Test bundle ID: `com.mindgrind.opcamera.tests`
+          - App display name: `OPcamera`
+          - Legacy `.igcam` file extension and UTI identifiers retained for compatibility.
+          - Internal IGCam subsystem names retained where they are code/API identifiers.
+          - The original source app icon is retained; no replacement art was provided or invented.
+
+          ## Validation status
+
+          CI below performs XcodeGen generation, Metal compilation, simulator XCTest, an unsigned
+          device-target Release build, app-bundle validation, IPA packaging and SHA-256 generation.
+          Physical iPhone testing is not performed by this hosted workflow. Do not interpret an
+          unsigned IPA or simulator build as a signed installable release or physical-device test.
+          """
+          (migration_dir / "OPCAMERA_MIGRATION.md").write_text(report, encoding="utf-8")
+
+          # Verify complete path coverage and byte-for-byte preservation of all unmodified files.
+          paths = subprocess.check_output(
+              ["git", "-C", str(source), "ls-tree", "-r", "--name-only", source_sha],
+              text=True
+          ).splitlines()
+          missing = [p for p in paths if not (root / p).is_file()]
+          if missing:
+              raise SystemExit("Missing source files after copy: " + ", ".join(missing))
+          modified = {
+              "README.md",
+              "project.yml",
+              ".github/workflows/ios-build.yml",
+          }
+          mismatches = []
+          for p in paths:
+              if p in modified:
+                  continue
+              src_blob = subprocess.check_output(
+                  ["git", "-C", str(source), "rev-parse", f"{source_sha}:{p}"],
+                  text=True
+              ).strip()
+              dst_blob = subprocess.check_output(
+                  ["git", "hash-object", str(root / p)],
+                  text=True
+              ).strip()
+              if src_blob != dst_blob:
+                  mismatches.append(p)
+          if mismatches:
+              raise SystemExit("Source files changed unexpectedly: " + ", ".join(mismatches))
+          print(f"Verified {len(paths)} source-tracked paths; all unmodified files match source Git blob IDs.")
+          print("Destination-only migration files: Documentation/MIGRATION/OPCAMERA_MIGRATION.md and this workflow.")
+          PY
+
+      - name: Commit complete source port to destination branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git diff --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all
+          git commit -m "Port latest IGCam source and rebrand as OPcamera"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Verify Metal shader compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! xcrun -sdk iphonesimulator metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphonesimulator metal --version
+          xcrun -sdk iphonesimulator metal -c -target air64-apple-ios26.0-simulator AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/OPcamera_sim.air
+          xcrun -sdk iphoneos metal -c -target arm64-apple-ios26.0 AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/OPcamera_device.air
+
+      - name: Generate OPcamera Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          test -d OPcamera.xcodeproj
+          xcodebuild -list -project OPcamera.xcodeproj
+
+      - name: Run simulator XCTest suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIM_ID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              version = tuple(int(x) for x in re.findall(r"\d+", runtime))
+              for device in devices:
+                  if device.get("isAvailable") and "iPhone" in device.get("name", ""):
+                      name = device["name"]
+                      score = (3 if "17 Pro Max" in name else (2 if "Pro Max" in name else 1), version, name)
+                      candidates.append((score, device["udid"]))
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          candidates.sort(reverse=True)
+          print(candidates[0][1])
+          ')"
+          echo "Simulator UDID: $SIM_ID"
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          mkdir -p build
+          xcodebuild test \
+            -project OPcamera.xcodeproj \
+            -scheme OPcamera \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -configuration Debug \
+            -resultBundlePath build/OPcamera-tests.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > build/test.log 2>&1 || {
+              grep -nE "error:|BUILD FAILED|TEST FAILED|fatal error:|Test Case .* failed|XCTAssert" build/test.log | head -n 120 || true
+              tail -n 120 build/test.log || true
+              exit 65
+            }
+          grep -E "Executed [1-9][0-9]* tests" build/test.log
+          tail -n 40 build/test.log
+
+      - name: Build unsigned device Release app
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project OPcamera.xcodeproj \
+            -scheme OPcamera \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO \
+            > build/release.log 2>&1 || {
+              grep -nE "error:|BUILD FAILED|fatal error:" build/release.log | head -n 120 || true
+              tail -n 120 build/release.log || true
+              exit 65
+            }
+          tail -n 30 build/release.log
+
+      - name: Validate bundle, package unsigned IPA and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/OPcamera.app"
+          test -d "$APP_PATH"
+          file "$APP_PATH/OPcamera"
+          lipo -info "$APP_PATH/OPcamera" | tee /tmp/opcamera-lipo.txt
+          grep -q arm64 /tmp/opcamera-lipo.txt
+          plutil -lint "$APP_PATH/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")" = "com.mindgrind.opcamera"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP_PATH/Info.plist")" = "OPcamera"
+          test -s "$APP_PATH/default.metallib"
+          test -f "$APP_PATH/Profiles/48-12/manifest.json"
+          test -f "$APP_PATH/Profiles/45-15/manifest.json"
+          test -f "$APP_PATH/Profiles/live-photo-video/template.mov"
+          test -f "$APP_PATH/NOTICE.md"
+          test -f "$APP_PATH/LICENSE"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -qry OPcamera.ipa Payload && unzip -t OPcamera.ipa | tail -n 5)
+          (cd dist && shasum -a 256 OPcamera.ipa > OPcamera.ipa.sha256 && shasum -a 256 -c OPcamera.ipa.sha256)
+          XCODE_VER="$(xcodebuild -version | tr '\n' ' ')"
+          SDK_VER="$(xcodebuild -showsdks | grep iphoneos | tail -n 1 | xargs)"
+          APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          SHA_SUM="$(awk '{print $1}' dist/OPcamera.ipa.sha256)"
+          IPA_SIZE="$(wc -c < dist/OPcamera.ipa | xargs)"
+          cat > dist/BUILD_INFO.txt <<EOF
+          Application: OPcamera
+          Bundle ID: com.mindgrind.opcamera
+          Version: ${APP_VER}
+          Commit SHA: ${GITHUB_SHA}
+          Branch: ${GITHUB_REF_NAME}
+          Runner: macos-26
+          Xcode: ${XCODE_VER}
+          iOS SDK: ${SDK_VER}
+          Minimum Deployment Target: iOS 26.0
+          Signing Status: UNSIGNED
+          IPA Size (bytes): ${IPA_SIZE}
+          SHA-256: ${SHA_SUM}
+          Source Commit: ae2972b7b0a952d6decfe1f54163963de379e121
+          EOF
+
+      - name: Upload build, test and migration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opcamera-validation-${{ github.run_number }}
+          path: |
+            dist/OPcamera.ipa
+            dist/OPcamera.ipa.sha256
+            dist/BUILD_INFO.txt
+            build/test.log
+            build/release.log
+            build/OPcamera-tests.xcresult
+          if-no-files-found: ignore
+          retention-days: 90
