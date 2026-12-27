@@ -80,19 +80,9 @@ public final class AGImagePipeline: @unchecked Sendable {
             image = beautyEngine.apply(image, settings: effectiveBeauty, skinMask: skinMask, isLivePreview: !isFinalCapture)
         }
 
-        // 3. Portrait computational bokeh & virtual lighting (when enabled)
-        if configuration.portrait.isEnabled {
-            image = portraitEngine.apply(
-                image,
-                settings: configuration.portrait,
-                depthMap: depthMap,
-                normalizedDepthMap: normalizedDepthMap,
-                personMask: personMask,
-                hairMask: hairMask,
-                skinMask: skinMask
-            )
-        }
-
+        // 3. Portrait is deliberately NOT software-blurred here. The capture path
+        // preserves Apple's AVFoundation-generated depth + Portrait Effects Matte
+        // in HEIF so Photos can apply its native, editable depth rendering.
         // 4. Photographic Styles 3 equivalent (only run when user actually selects a look/tone/texture/grain!)
         if configuration.style.hasActiveEffect || configuration.grading.hasActiveEffect {
             image = stylesEngine.apply(image, style: configuration.style, grading: configuration.grading)
