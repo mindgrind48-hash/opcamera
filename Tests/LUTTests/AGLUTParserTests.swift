@@ -1,5 +1,5 @@
 import XCTest
-@testable import igcam
+@testable import OPcamera
 
 final class AGLUTParserTests: XCTestCase {
     func testParseValidIdentity2x2x2Cube() throws {
