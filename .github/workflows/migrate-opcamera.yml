@@ -100,31 +100,27 @@ jobs:
           focus_path = root / "AGiPhoneCamera/Panorama/AGPanoramaEngine.swift"
           focus = focus_path.read_text(encoding="utf-8")
 
-          old_result = """public struct AGFocusStackResult: Sendable {
-              public let image: CIImage
-              public let sourceFrameCount: Int
-          }
-          """
-          new_result = """public struct AGFocusStackMemoryPlan: Equatable, Sendable {
-              public let width: Int
-              public let height: Int
-              public let sourceByteBudget: Int
-              public let projectedSourceByteCount: Int
-              public let didDownscale: Bool
-          }
-
-          public struct AGFocusStackResult: Sendable {
-              public let image: CIImage
-              public let sourceFrameCount: Int
-              public let outputWidth: Int
-              public let outputHeight: Int
-              public let wasDownscaledForMemoryBudget: Bool
-          }
-          """
-          if old_result not in focus:
+          old_result_pattern = r"public struct AGFocusStackResult: Sendable \{\s+public let image: CIImage\s+public let sourceFrameCount: Int\s+\}"
+          new_result = "\n".join([
+              "public struct AGFocusStackMemoryPlan: Equatable, Sendable {",
+              "    public let width: Int",
+              "    public let height: Int",
+              "    public let sourceByteBudget: Int",
+              "    public let projectedSourceByteCount: Int",
+              "    public let didDownscale: Bool",
+              "}",
+              "",
+              "public struct AGFocusStackResult: Sendable {",
+              "    public let image: CIImage",
+              "    public let sourceFrameCount: Int",
+              "    public let outputWidth: Int",
+              "    public let outputHeight: Int",
+              "    public let wasDownscaledForMemoryBudget: Bool",
+              "}"
+          ])
+          focus, replaced_result = re.subn(old_result_pattern, lambda _: new_result, focus, count=1)
+          if replaced_result != 1:
               raise SystemExit("Expected Focus Stack result declaration not found.")
-          focus = focus.replace(old_result, new_result, 1)
-
           old_constant = "    private static let maxFrameEdge: CGFloat = 2400.0\n"
           if old_constant not in focus:
               raise SystemExit("Expected Panorama memory constant not found.")
@@ -134,7 +130,7 @@ jobs:
               1
           )
 
-          new_focus_methods = """    /// Creates a checked memory plan for the aggregate retained source RGBA buffers.
+          new_focus_methods = r"""    /// Creates a checked memory plan for the aggregate retained source RGBA buffers.
           /// The 128 MiB budget excludes the fused output and Core Image/GPU transients, so it
           /// leaves room for those allocations instead of budgeting each frame independently.
           public static func focusStackMemoryPlan(
@@ -289,8 +285,8 @@ jobs:
           if old_return not in app_state:
               raise SystemExit("Focus Stack detached-task return was not found.")
           app_state = app_state.replace(old_return, new_return, 1)
-          old_toast = '                self.showToast("Focus stack saved (\\\\(encoded.count) frames)\\\\(vaultSuffix)")'
-          new_toast = """                let memoryNote = encoded.downscaled
+          old_toast = r'                self.showToast("Focus stack saved (\\(encoded.count) frames)\\(vaultSuffix)")'
+          new_toast = r"""                let memoryNote = encoded.downscaled
                     ? " · memory-safe output \\\\(encoded.width)×\\\\(encoded.height)"
                     : ""
                 self.showToast("Focus stack saved (\\\\(encoded.count) frames)\\\\(memoryNote)\\\\(vaultSuffix)")"""
