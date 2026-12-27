@@ -697,6 +697,12 @@ public final class AppState: ObservableObject {
             let config = cap.renderConfig
             let supportedDims = camera.currentSupportedMaxPhotoDimensions()
             let wantsPortrait = (cap.mode == .portrait || config.portrait.isEnabled)
+            // Apple Portrait depth + Portrait Effects Matte require a processed HEIF capture.
+            // Do not let a user-selected JPEG/RAW setting silently disable the native matte.
+            let captureFormat: AGCaptureFormat = wantsPortrait ? .heif : cap.format
+            if wantsPortrait && cap.format != .heif {
+                showToast("Portrait uses HEIF to preserve Apple's native depth data.")
+            }
             let wantsStyles3 = cap.autoUnlockStyles3
 
             // Stage 1: Capture source (single frame OR HDR exposure bracket — NO early return bypass!)
@@ -704,7 +710,7 @@ public final class AppState: ObservableObject {
             var hdrFusedCI: CIImage?
             var hdrCountLabel = ""
 
-            if config.processingMode == .smartHDR && config.hdrLevel != .off && !cap.format.isRAW {
+            if config.processingMode == .smartHDR && config.hdrLevel != .off && !cap.format.isRAW && !wantsPortrait {
                 // Cap HDR bracket resolution at 24MP to prevent 3-5x 48MP Jetsam memory spikes
                 let bracketRes: AGResolutionPreference = (cap.resolution == .max48MP) ? .balanced24MP : cap.resolution
                 if cap.resolution == .max48MP {
@@ -731,7 +737,7 @@ public final class AppState: ObservableObject {
 
             if primaryCaptured == nil {
                 primaryCaptured = try await captureEngine.capturePhoto(
-                    format: cap.format,
+                    format: captureFormat,
                     resolution: cap.resolution,
                     flashMode: cap.flashMode,
                     livePhoto: cap.livePhotoEnabled,
@@ -791,8 +797,8 @@ public final class AppState: ObservableObject {
                 cap.mode == .nightSight ||
                 cap.mode == .actionPan ||
                 (camera.activePosition == .front && cap.upscaleFrontTo24MP) ||
-                cap.format == .tiff ||
-                cap.format == .jpeg
+                captured.formatUsed == .tiff ||
+                captured.formatUsed == .jpeg
 
             if !needsSoftwarePixelPipeline, let nativeHEIC = captured.processedData {
                 var saveData = nativeHEIC
@@ -904,7 +910,7 @@ public final class AppState: ObservableObject {
                 lastFrontResolutionNote = String(format: "Native %.0fMP", mp.rounded())
             }
 
-            let outputFormat: AGCaptureFormat = (cap.format == .tiff || cap.format == .jpeg) ? cap.format : .heif
+            let outputFormat: AGCaptureFormat = (captured.formatUsed == .tiff || captured.formatUsed == .jpeg) ? captured.formatUsed : .heif
             // Round-5 fix: embed depth ONLY when the software Portrait stage did NOT already blur pixels
             // AND geometry was unchanged (no HDR fusion / crop / upscale misalignment!).
             // Portrait remains Apple's native HEIF depth/matte capture; no software blur is baked here.
