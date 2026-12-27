@@ -16,6 +16,10 @@ public enum AGCameraMode: String, CaseIterable, Identifiable, Codable, Sendable 
 
     public var id: String { rawValue }
 
+    /// Deliberately small camera mode rail. Experimental/secondary modes remain
+    /// decodable for old presets but are no longer exposed in the camera UI.
+    public static let primaryModes: [AGCameraMode] = [.photo, .portrait, .nightSight, .longExposure]
+
     /// Backward-compatible decoding for legacy saved presets that referenced removed `"Night"` or `"Pro"` modes.
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
