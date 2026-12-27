@@ -267,20 +267,14 @@ public struct AGEditorView: View {
     }
 
     private var portraitControls: some View {
-        VStack(spacing: 10) {
-            Toggle("Computational Portrait Blur", isOn: $recipe.portrait.isEnabled).tint(AGTheme.amber)
-            Text("Software aperture simulation — does not alter physical lens optics.")
-                .font(.caption2).foregroundStyle(AGTheme.muted)
-            AGLabeledSlider(title: "Simulated Aperture", value: $recipe.portrait.simulatedFStop, range: 1.4...16.0, format: { String(format: "ƒ/%.1f", $0) })
-            AGLabeledSlider(title: "Focus X", value: $recipe.portrait.focusPointX, range: 0...1)
-            AGLabeledSlider(title: "Focus Y", value: $recipe.portrait.focusPointY, range: 0...1)
-            Picker("Bokeh Shape", selection: $recipe.portrait.bokehShape) {
-                ForEach(AGBokehShape.allCases) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
-            Picker("Portrait Light", selection: $recipe.portrait.lightPreset) {
-                ForEach(AGPortraitLightPreset.allCases) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.menu).tint(AGTheme.amber)
-            Toggle("Show Depth Visualization", isOn: $recipe.portrait.showDepthMap).tint(AGTheme.amber)
+        VStack(spacing: 8) {
+            Label("Native Portrait Depth", systemImage: "camera.aperture")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(AGTheme.bone)
+            Text("OPcamera preserves AVFoundation depth and Portrait Effects Matte data in supported HEIF captures. Open the photo in Apple Photos and choose Edit to adjust native depth and ƒ controls. OPcamera does not bake simulated bokeh into the image.")
+                .font(.caption2)
+                .foregroundStyle(AGTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
