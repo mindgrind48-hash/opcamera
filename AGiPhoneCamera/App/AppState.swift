@@ -249,8 +249,12 @@ public final class AppState: ObservableObject {
             motion.stop()
         }
 
-        // Depth stream only runs in Portrait mode or when computational Portrait blur is enabled
-        let needsDepth = !overlayOpen && (selectedMode == .portrait || settings.renderConfig.portrait.isEnabled)
+        // Hardware depth is also required by capture features requesting semantic mattes.
+        let config = settings.renderConfig
+        let needsSemanticMattes = config.beauty.hasActiveEffect ||
+            (config.style.texturePreset == .softSkin && config.style.textureIntensity > 0.01) ||
+            (settings.autoUnlockStyles3OnSave && !settings.livePhotoEnabled)
+        let needsDepth = !overlayOpen && (selectedMode == .portrait || config.portrait.isEnabled || needsSemanticMattes)
         camera.setDepthStreamEnabled(needsDepth)
 
         // CPU Histogram YUV scan only runs when Histogram toggle is ON, viewfinder is visible, and pressure is safe
