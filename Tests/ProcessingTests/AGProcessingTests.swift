@@ -1,6 +1,6 @@
 import XCTest
 import CoreImage
-@testable import igcam
+@testable import OPcamera
 
 final class AGProcessingTests: XCTestCase {
     private let renderer = AGMetalRenderer()
