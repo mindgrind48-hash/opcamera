@@ -490,8 +490,24 @@ public struct CameraView: View {
             let captureBusy = appState.isCaptureSessionBusy
             HStack(spacing: 6) {
                 let rearLenses = camera.capabilityReport.availableLenses.filter { $0.position == .back }
-                if rearLenses.isEmpty {
-                    // Display honest placeholder only until camera session reports actual devices
+                if camera.activePosition == .front {
+                    // The front camera has one physical lens; these are honest digital crop steps.
+                    ForEach([1.0, 1.2, 1.5, 2.0].filter { $0 <= camera.maxZoomFactor }, id: \.self) { factor in
+                        let isSelected = abs(camera.zoomFactor - CGFloat(factor)) < 0.06
+                        Button {
+                            guard !captureBusy else { return }
+                            camera.setZoomFactor(CGFloat(factor), animated: true)
+                        } label: {
+                            Text(String(format: "%.1f×", factor))
+                                .font(AGTheme.readoutFont(size: 12, weight: .bold))
+                                .foregroundStyle(isSelected ? .black : AGTheme.bone)
+                                .frame(width: 40, height: 32)
+                                .background(isSelected ? AGTheme.amber : Color.black.opacity(0.5), in: Circle())
+                                .overlay(Circle().strokeBorder(isSelected ? AGTheme.amber : AGTheme.glassBorder, lineWidth: 0.7))
+                        }
+                        .disabled(captureBusy)
+                    }
+                } else if rearLenses.isEmpty {
                     Text("Camera initializing…")
                         .font(AGTheme.readoutFont(size: 10))
                         .foregroundStyle(AGTheme.muted)
@@ -502,9 +518,6 @@ public struct CameraView: View {
                         Button {
                             guard !captureBusy else { return }
                             camera.selectLens(lens)
-                            if appState.selectedMode == .video {
-                                camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
-                            }
                         } label: {
                             Text(lens.displayName)
                                 .font(AGTheme.readoutFont(size: 12, weight: .bold))
