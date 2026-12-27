@@ -147,6 +147,7 @@ final class IGCamTests: XCTestCase {
 
         let s1 = AGSettingsStore(defaults: ud)
         XCTAssertFalse(s1.persistSettingsAcrossLaunches)
+        XCTAssertTrue(s1.autoUnlockStyles3OnSave, "Still-photo Styles 3 metadata unlock should be enabled by default")
         XCTAssertEqual(s1.renderConfig.processingMode, .stockOff)
         XCTAssertFalse(s1.needsGPUViewfinder)
 
@@ -172,7 +173,7 @@ final class IGCamTests: XCTestCase {
         s3.resetAllToStockDefaults()
         XCTAssertFalse(s3.persistSettingsAcrossLaunches)
         XCTAssertFalse(s3.renderConfig.hasAnyActiveProcessing)
-        XCTAssertFalse(s3.autoUnlockStyles3OnSave)
+        XCTAssertTrue(s3.autoUnlockStyles3OnSave, "Reset should restore the still-photo Styles 3 default")
         XCTAssertFalse(s3.needsGPUViewfinder)
     }
 
