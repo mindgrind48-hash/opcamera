@@ -51,6 +51,17 @@ This bounds retained source RGBA arrays only. It does not claim to cap the compl
 - Local-vault writes use atomic file writes and index commit/rollback handling.
 - Video metadata rotation is assigned at recording start in the writer-transform path; dynamic rotation during an active recording needs physical-device validation. Apple documents separate live preview/capture angles and the use of writer-input transforms for AVAssetWriter pipelines.
 
+## Open review items
+
+- **P2 — Video orientation across device rotation:** In the metadata path, OPcamera sets `AVAssetWriterInput.transform` once when recording starts. Apple's API documentation states this value cannot be changed after writing starts; the physical behavior when the device rotates during a clip therefore needs a product decision (orientation lock/notification or a future segmented-recording design) and device verification. The effects/GPU recording path must be evaluated separately.
+- **P2 — Vault sidecar/index crash window:** `updateRecipe` writes the recipe sidecar before committing the updated index entry. A process termination between those atomic writes can leave the sidecar newer than the recipe embedded in the index. Existing rollback handles ordinary thrown errors but cannot execute after process termination. The rendered original is versioned and retained; startup reconciliation or a single atomic transaction for the sidecar/index remains future work.
+
+These items are documented risks, not claims that a data-loss event or a user-visible video defect was reproduced. They must be retested/accepted before release.
+
+## Physical-device checklist
+
+See [iPhone 17 Pro Max Test Checklist](IPHONE_17_PRO_MAX_TEST_CHECKLIST.md) for first-launch permissions, lenses, preview/capture framing, RAW/ProRAW, Live Photos, Panorama, Focus Stack, video formats/orientation/audio, vault persistence, storage failure, interruptions and thermal stress.
+
 ## Validation status
 
 The destination workflow performs source-tree verification, XcodeGen generation, Metal shader compilation, simulator XCTest, an unsigned arm64 device-target Release build, bundle validation, unsigned IPA packaging and SHA-256 generation when a macOS runner is available.
