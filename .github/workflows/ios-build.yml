@@ -24,7 +24,7 @@ permissions:
 jobs:
   build-test-package:
     name: Build, Test & Package OPcamera.ipa
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
@@ -36,15 +36,21 @@ jobs:
           set -euo pipefail
           echo "=== System ==="
           sw_vers
-          uname -m | grep -qx "x86_64" || { echo "ERROR: Expected Intel x86_64 runner" >&2; exit 1; }
+          uname -m | grep -qx "arm64" || { echo "ERROR: Expected Apple Silicon arm64 runner" >&2; exit 1; }
           uname -m
-          echo "=== Installed Xcode toolchains ==="
-          ls -d /Applications/Xcode*.app || true
-          NEWEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$NEWEST_XCODE" ]; then
-            echo "Selecting: $NEWEST_XCODE"
-            sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
-          fi
+          echo "=== Installed Xcode 26 toolchains ==="
+          ls -d /Applications/Xcode_26*.app
+          NEWEST_XCODE="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          apps = [p for p in Path("/Applications").glob("Xcode_26*.app") if p.is_dir()]
+          apps.sort(key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.name)))
+          print(apps[-1] if apps else "")
+          PY
+          )"
+          test -n "$NEWEST_XCODE" || { echo "ERROR: No Xcode 26.x installation found" >&2; exit 1; }
+          echo "Selecting: $NEWEST_XCODE"
+          sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
           echo "=== Selected Xcode ==="
           xcodebuild -version
           xcodebuild -version | grep -Eq '^Xcode 26\.' || { echo "ERROR: Xcode 26.x is required on this runner" >&2; exit 1; }
@@ -117,6 +123,8 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIM_ID" \
             -configuration Debug \
             -resultBundlePath build/test.xcresult \
+            -parallel-testing-enabled NO \
+            -jobs 2 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -152,6 +160,7 @@ jobs:
             -configuration Release \
             -destination "generic/platform=iOS" \
             -derivedDataPath build/DerivedData \
+            -jobs 2 \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
@@ -220,7 +229,7 @@ jobs:
           Build Number: ${GITHUB_RUN_NUMBER}
           Commit SHA: ${GITHUB_SHA}
           Branch/Ref: ${GITHUB_REF_NAME}
-          Runner: macos-15-intel (GitHub-hosted macOS 15 Intel x64)
+          Runner: macos-26 (GitHub-hosted macOS 26 Apple Silicon arm64)
           Xcode: ${XCODE_VER}
           iOS SDK: ${SDK_VER}
           Minimum Deployment Target: iOS 26.0
