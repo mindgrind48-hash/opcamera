@@ -17,7 +17,7 @@ concurrency:
 jobs:
   migrate-build-test:
     name: Migrate, rebrand, build and test OPcamera
-    runs-on: macos-26-intel
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Checkout destination branch
@@ -342,10 +342,31 @@ jobs:
           workflow = workflow_path.read_text(encoding="utf-8")
           workflow = workflow.replace("igcam", "OPcamera")
           workflow = workflow.replace("com.mindgrind.OPcamera", "com.mindgrind.opcamera")
+          workflow = re.sub(
+              r"(?m)^(\\s*runs-on:\\s*)macos-26-intel\\s*$",
+              r"\\1macos-15-intel",
+              workflow
+          )
           workflow = workflow.replace(
               "Runner: macos-26 (Apple Silicon arm64)",
-              "Runner: macos-26-intel (GitHub-hosted macOS 26 Intel x64)"
+              "Runner: macos-15-intel (GitHub-hosted macOS 15 Intel x64)"
           )
+          workflow = workflow.replace(
+              "Runner: macos-26-intel (GitHub-hosted macOS 26 Intel x64)",
+              "Runner: macos-15-intel (GitHub-hosted macOS 15 Intel x64)"
+          )
+          workflow = workflow.replace(
+              '          echo "=== System ==="\\n          sw_vers\\n          uname -m',
+              '          echo "=== System ==="\\n          sw_vers\\n          uname -m | grep -qx "x86_64" || { echo "ERROR: Expected Intel x86_64 runner" >&2; exit 1; }\\n          uname -m'
+          )
+          workflow = workflow.replace(
+              '          xcodebuild -version\\n          echo "=== SDKs ==="',
+              '          xcodebuild -version\\n          xcodebuild -version | grep -Eq \'^Xcode 26\\\\.\' || { echo "ERROR: Xcode 26.x is required on this runner" >&2; exit 1; }\\n          echo "=== SDKs ==="'
+          )
+          if "runs-on: macos-15-intel" not in workflow:
+              raise SystemExit("Copied iOS workflow was not switched to macos-15-intel")
+          if "Expected Intel x86_64 runner" not in workflow or "Xcode 26.x is required" not in workflow:
+              raise SystemExit("Copied iOS workflow is missing Intel/Xcode validation guards")
           workflow_path.write_text(workflow, encoding="utf-8")
 
           # Preserve the original feature documentation in Documentation/ while creating
@@ -524,7 +545,12 @@ jobs:
             brew install xcodegen
           fi
           xcodegen --version
+          XCODE_26_APP="$(python3 -c 'from pathlib import Path; import re; p=[x for x in Path("/Applications").glob("Xcode_26*.app") if x.is_dir()]; p.sort(key=lambda x: tuple(map(int,re.findall(r"\\d+",x.name)))); print(p[-1] if p else "")')"
+          test -n "$XCODE_26_APP" || { echo "ERROR: No Xcode 26.x installation found" >&2; exit 1; }
+          echo "Selecting Xcode: $XCODE_26_APP"
+          sudo xcode-select -s "$XCODE_26_APP/Contents/Developer"
           xcodebuild -version
+          xcodebuild -version | grep -Eq '^Xcode 26\\.' || { echo "ERROR: Xcode 26.x is required" >&2; exit 1; }
           xcodebuild -showsdks
 
       - name: Verify Metal shader compilation
