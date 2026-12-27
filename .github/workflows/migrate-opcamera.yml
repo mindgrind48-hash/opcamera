@@ -272,7 +272,7 @@ jobs:
           fi
           xcrun -sdk iphonesimulator metal --version
           xcrun -sdk iphonesimulator metal -c -target air64-apple-ios26.0-simulator AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/OPcamera_sim.air
-          xcrun -sdk iphoneos metal -c -target arm64-apple-ios26.0 AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/OPcamera_device.air
+          xcrun -sdk iphoneos metal -c -target air64-apple-ios26.0 AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/OPcamera_device.air
 
       - name: Generate OPcamera Xcode project
         shell: bash
