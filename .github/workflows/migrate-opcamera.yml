@@ -17,7 +17,7 @@ concurrency:
 jobs:
   migrate-build-test:
     name: Migrate, rebrand, build and test OPcamera
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Checkout destination branch
@@ -344,7 +344,7 @@ jobs:
           workflow = workflow.replace("com.mindgrind.OPcamera", "com.mindgrind.opcamera")
           workflow = workflow.replace(
               "Runner: macos-26 (Apple Silicon arm64)",
-              "Runner: macos-26 (GitHub-hosted macOS 26)"
+              "Runner: macos-26-intel (GitHub-hosted macOS 26 Intel x64)"
           )
           workflow_path.write_text(workflow, encoding="utf-8")
 
@@ -640,7 +640,7 @@ jobs:
           Version: ${APP_VER}
           Commit SHA: ${GITHUB_SHA}
           Branch: ${GITHUB_REF_NAME}
-          Runner: macos-26
+          Runner: macos-26-intel
           Xcode: ${XCODE_VER}
           iOS SDK: ${SDK_VER}
           Minimum Deployment Target: iOS 26.0
