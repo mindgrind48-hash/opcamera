@@ -9,9 +9,20 @@ public struct AGPanoramaResult: Sendable {
     public let height: Int
 }
 
+public struct AGFocusStackMemoryPlan: Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let sourceByteBudget: Int
+    public let projectedSourceByteCount: Int
+    public let didDownscale: Bool
+}
+
 public struct AGFocusStackResult: Sendable {
     public let image: CIImage
     public let sourceFrameCount: Int
+    public let outputWidth: Int
+    public let outputHeight: Int
+    public let wasDownscaledForMemoryBudget: Bool
 }
 
 /// Panorama Stitching & Focus Stacking Engine.
@@ -30,6 +41,7 @@ public final class AGPanoramaEngine: @unchecked Sendable {
     private static let maxOutputBytes = 96 * 1024 * 1024
     private static let maxCombinedImageBytes = 256 * 1024 * 1024
     private static let maxFrameEdge: CGFloat = 2400.0
+    private static let maxFocusStackSourceBytes = 128 * 1024 * 1024
 
     public init(renderer: AGMetalRenderer = AGMetalRenderer()) {
         self.renderer = renderer
@@ -478,45 +490,132 @@ public final class AGPanoramaEngine: @unchecked Sendable {
 
     // MARK: Focus Stacking (Laplacian Sharpness Map Fusion)
 
+    /// Creates a checked memory plan for the aggregate retained source RGBA buffers.
+    /// The 128 MiB budget excludes the fused output and Core Image/GPU transients.
+    public static func focusStackMemoryPlan(
+        width: Int,
+        height: Int,
+        frameCount: Int
+    ) -> AGFocusStackMemoryPlan? {
+        guard width > 0, height > 0, frameCount >= 2 else { return nil }
+        let budget = maxFocusStackSourceBytes
+        let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pixelOverflow else { return nil }
+        let (sourceBytesPerFrame, sourceOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !sourceOverflow else { return nil }
+        let allowedBytesPerFrame = budget / frameCount
+        guard allowedBytesPerFrame >= 4 else { return nil }
+
+        if sourceBytesPerFrame <= allowedBytesPerFrame {
+            return AGFocusStackMemoryPlan(
+                width: width,
+                height: height,
+                sourceByteBudget: budget,
+                projectedSourceByteCount: sourceBytesPerFrame * frameCount,
+                didDownscale: false
+            )
+        }
+
+        let allowedPixelsPerFrame = allowedBytesPerFrame / 4
+        guard allowedPixelsPerFrame > 0 else { return nil }
+        var scale = sqrt(Double(allowedPixelsPerFrame) / Double(pixelCount))
+        for _ in 0..<16 {
+            let targetWidth = max(1, min(width, Int(floor(Double(width) * scale))))
+            let targetHeight = max(1, min(height, Int(floor(Double(height) * scale))))
+            let (targetPixels, targetPixelOverflow) = targetWidth.multipliedReportingOverflow(by: targetHeight)
+            if !targetPixelOverflow {
+                let (targetBytes, targetByteOverflow) = targetPixels.multipliedReportingOverflow(by: 4)
+                if !targetByteOverflow && targetBytes <= allowedBytesPerFrame {
+                    return AGFocusStackMemoryPlan(
+                        width: targetWidth,
+                        height: targetHeight,
+                        sourceByteBudget: budget,
+                        projectedSourceByteCount: targetBytes * frameCount,
+                        didDownscale: true
+                    )
+                }
+            }
+            scale *= 0.995
+        }
+        return nil
+    }
+
     public func focusStack(_ frames: [CIImage]) -> AGFocusStackResult? {
         guard frames.count >= 2 else {
             AGLogger.studio.warning("Focus stacking requires at least 2 bracketed frames.")
             return nil
         }
-        let bounds = frames[0].extent.integral
-        let width = Int(bounds.width)
-        let height = Int(bounds.height)
-        guard width > 0, height > 0 else { return nil }
-
-        var buffers: [[UInt8]] = []
-        for frame in frames {
-            if let buffer = renderer.renderToRGBA8(frame, extent: bounds) {
-                buffers.append(buffer.bytes)
-            }
+        let sourceBounds = frames[0].extent.integral
+        let sourceWidth = Int(sourceBounds.width)
+        let sourceHeight = Int(sourceBounds.height)
+        guard sourceWidth > 0, sourceHeight > 0,
+              let plan = Self.focusStackMemoryPlan(
+                  width: sourceWidth,
+                  height: sourceHeight,
+                  frameCount: frames.count
+              ) else {
+            AGLogger.studio.warning("Focus stacking cancelled: invalid dimensions or memory budget.")
+            return nil
         }
+
+        let renderBounds = CGRect(x: 0, y: 0, width: plan.width, height: plan.height)
+        let scaleX = CGFloat(plan.width) / CGFloat(sourceWidth)
+        let scaleY = CGFloat(plan.height) / CGFloat(sourceHeight)
+        let expectedByteCount = plan.width * plan.height * 4
+        var buffers: [[UInt8]] = []
+        buffers.reserveCapacity(frames.count)
+
+        for frame in frames {
+            let frameBounds = frame.extent.integral
+            guard Int(frameBounds.width) == sourceWidth,
+                  Int(frameBounds.height) == sourceHeight else {
+                AGLogger.studio.warning("Skipping focus frame with mismatched dimensions.")
+                continue
+            }
+            let normalized = frame.transformed(
+                by: CGAffineTransform(translationX: -frameBounds.minX, y: -frameBounds.minY)
+            )
+            let scaled = normalized
+                .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                .cropped(to: renderBounds)
+            guard let buffer = renderer.renderToRGBA8(scaled, extent: renderBounds),
+                  buffer.width == plan.width,
+                  buffer.height == plan.height,
+                  buffer.bytes.count == expectedByteCount else {
+                continue
+            }
+            buffers.append(buffer.bytes)
+        }
+
         guard buffers.count >= 2 else { return nil }
-        let fused = Self.focusStackRGBA8(buffers, width: width, height: height)
-        let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        let fused = Self.focusStackRGBA8(buffers, width: plan.width, height: plan.height)
+        let (pixelCount, pixelOverflow) = plan.width.multipliedReportingOverflow(by: plan.height)
         guard !pixelOverflow else { return nil }
         let (requiredBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
-        guard !byteOverflow, fused.count >= requiredBytes,
+        guard !byteOverflow, fused.count == requiredBytes,
               let provider = CGDataProvider(data: Data(fused) as CFData),
               let cgImage = CGImage(
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bitsPerPixel: 32,
-                bytesPerRow: width * 4,
-                space: renderer.colourSpace,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: true,
-                intent: .defaultIntent
+                  width: plan.width,
+                  height: plan.height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: plan.width * 4,
+                  space: renderer.colourSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
               ) else {
             return nil
         }
-        return AGFocusStackResult(image: CIImage(cgImage: cgImage), sourceFrameCount: buffers.count)
+        return AGFocusStackResult(
+            image: CIImage(cgImage: cgImage),
+            sourceFrameCount: buffers.count,
+            outputWidth: plan.width,
+            outputHeight: plan.height,
+            wasDownscaledForMemoryBudget: plan.didDownscale
+        )
     }
 
     public static func focusStackRGBA8(_ frames: [[UInt8]], width: Int, height: Int) -> [UInt8] {
