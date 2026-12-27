@@ -31,7 +31,7 @@ public struct AGLibraryView: View {
                     ContentUnavailableView(
                         "No Captures Yet",
                         systemImage: "photo.on.rectangle.angled",
-                        description: Text("Photos captured in igcam are preserved with untouched originals and non-destructive recipes.")
+                        description: Text("Photos captured in OPcamera are preserved with untouched originals and non-destructive recipes.")
                     )
                 } else {
                     ScrollView {
@@ -65,7 +65,7 @@ public struct AGLibraryView: View {
                 }
             }
             .searchable(text: $searchText, prompt: "Search lens, look, mode")
-            .navigationTitle("igcam Library")
+            .navigationTitle("OPcamera Library")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Done") { dismiss() } }
             }
