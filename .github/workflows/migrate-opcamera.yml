@@ -26,6 +26,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
+      - name: Fast-forward checkout to the latest destination branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin "${GITHUB_REF_NAME}"
+          git merge --ff-only "origin/${GITHUB_REF_NAME}"
+
+
       - name: Fetch and verify the pinned source commit
         shell: bash
         run: |
@@ -499,8 +507,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git fetch origin "${GITHUB_REF_NAME}"
-          git merge --ff-only "origin/${GITHUB_REF_NAME}"
           git diff --check
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
