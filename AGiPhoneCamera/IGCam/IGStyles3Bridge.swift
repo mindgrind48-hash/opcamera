@@ -44,6 +44,18 @@ public final class IGStyles3Bridge: @unchecked Sendable {
         detectPeople: Bool = true,
         allowSDR: Bool = true
     ) throws -> IGStyles3BridgeResult {
+        // iPhone 18 / already-updated HEICs can already contain the complete
+        // Styles 3 + Texture/Grain graph. Treat that as success, not a second
+        // patch attempt (StylePorter correctly refuses duplicate Texture data).
+        if eligibility(of: heicData, allowSDR: allowSDR) == .alreadyHasStyles3 {
+            return IGStyles3BridgeResult(
+                data: heicData,
+                modeLabel: "already-styled",
+                textureSummary: "Styles 3 and Texture/Grain already present",
+                warnings: []
+            )
+        }
+
         let options = StylePortOptions(
             analyzePhoto: analyzePhoto,
             texture: true,
