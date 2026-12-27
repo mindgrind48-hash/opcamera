@@ -132,7 +132,7 @@ public enum AGHDRCaptureStrategy: String, CaseIterable, Identifiable, Codable, S
         case .opcamera:
             return "Processed exposure bracket · Vision alignment · 16-bit Metal fusion"
         case .photonRaw:
-            return "3-frame Bayer RAW bracket · exposure normalization · 16-bit Metal fusion · 12MP safety cap"
+            return "Bayer mosaic RAW merge · Metal ghost rejection · DNG colour calibration · 12MP cap"
         }
     }
 }
@@ -502,15 +502,15 @@ public struct AGBeautySettings: Codable, Equatable, Sendable {
             // Original OPcamera implementation: stronger bilateral smoothing with high pore/detail retention.
             // This is an independent approximation, not Google's proprietary GCam processing.
             isEnabled = true
-            skinSmoothing = 0.68
-            skinTexture = 0.84
-            skinToneBalance = 0.02
-            blemishSoftening = 0.38
-            rednessCorrection = 0.22
-            skinBrightness = 0.035
-            warmth = 0.015
-            glow = 0.08
-            detailRestoration = 0.92
+            skinSmoothing = OPCameraTuningConfig.GCamStyleRetouch.smoothing
+            skinTexture = OPCameraTuningConfig.GCamStyleRetouch.textureRetention
+            skinToneBalance = OPCameraTuningConfig.GCamStyleRetouch.skinToneBalance
+            blemishSoftening = OPCameraTuningConfig.GCamStyleRetouch.blemishSoftening
+            rednessCorrection = OPCameraTuningConfig.GCamStyleRetouch.rednessCorrection
+            skinBrightness = OPCameraTuningConfig.GCamStyleRetouch.skinBrightness
+            warmth = OPCameraTuningConfig.GCamStyleRetouch.warmth
+            glow = OPCameraTuningConfig.GCamStyleRetouch.glow
+            detailRestoration = OPCameraTuningConfig.GCamStyleRetouch.detailRestoration
         }
     }
 

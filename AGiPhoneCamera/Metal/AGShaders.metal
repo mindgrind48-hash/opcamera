@@ -498,3 +498,278 @@ kernel void igActionPanBlur(
     float3 blurred = acc / max(wSum, 1e-5f);
     outTex.write(float4(mix(base.rgb, blurred, bgWeight), base.a), gid);
 }
+
+
+// MARK: - Photon HDR: clean-room Bayer RAW bracket merge
+
+struct AGPhotonBayerMergeParams {
+    uint width;
+    uint height;
+    uint frameCount;
+    uint cfaPattern;
+    uint rowBytes0;
+    uint rowBytes1;
+    uint rowBytes2;
+    uint rowBytes3;
+    uint rowBytes4;
+    int shiftX0;
+    int shiftX1;
+    int shiftX2;
+    int shiftX3;
+    int shiftX4;
+    int shiftY0;
+    int shiftY1;
+    int shiftY2;
+    int shiftY3;
+    int shiftY4;
+    float exposureScale0;
+    float exposureScale1;
+    float exposureScale2;
+    float exposureScale3;
+    float exposureScale4;
+    uint referenceIndex;
+    float blackLevel;
+    float whiteLevel;
+    float ghostThreshold;
+};
+
+static inline uint agPhotonRowBytes(uint index, constant AGPhotonBayerMergeParams &p) {
+    switch (index) {
+        case 0: return p.rowBytes0;
+        case 1: return p.rowBytes1;
+        case 2: return p.rowBytes2;
+        case 3: return p.rowBytes3;
+        default: return p.rowBytes4;
+    }
+}
+
+static inline int agPhotonShiftX(uint index, constant AGPhotonBayerMergeParams &p) {
+    switch (index) {
+        case 0: return p.shiftX0;
+        case 1: return p.shiftX1;
+        case 2: return p.shiftX2;
+        case 3: return p.shiftX3;
+        default: return p.shiftX4;
+    }
+}
+
+static inline int agPhotonShiftY(uint index, constant AGPhotonBayerMergeParams &p) {
+    switch (index) {
+        case 0: return p.shiftY0;
+        case 1: return p.shiftY1;
+        case 2: return p.shiftY2;
+        case 3: return p.shiftY3;
+        default: return p.shiftY4;
+    }
+}
+
+static inline float agPhotonExposureScale(uint index, constant AGPhotonBayerMergeParams &p) {
+    switch (index) {
+        case 0: return p.exposureScale0;
+        case 1: return p.exposureScale1;
+        case 2: return p.exposureScale2;
+        case 3: return p.exposureScale3;
+        default: return p.exposureScale4;
+    }
+}
+
+static inline float agPhotonRawAt(
+    device const ushort *source,
+    uint rowBytes,
+    int x,
+    int y,
+    constant AGPhotonBayerMergeParams &p
+) {
+    int sx = clamp(x, 0, int(p.width) - 1);
+    int sy = clamp(y, 0, int(p.height) - 1);
+    uint wordIndex = uint(sy) * (rowBytes / 2u) + uint(sx);
+    return float(source[wordIndex] & 0x3FFFu);
+}
+
+static inline float agPhotonFrameAt(
+    uint index,
+    int x,
+    int y,
+    constant AGPhotonBayerMergeParams &p,
+    device const ushort *f0,
+    device const ushort *f1,
+    device const ushort *f2,
+    device const ushort *f3,
+    device const ushort *f4
+) {
+    int sx = x + agPhotonShiftX(index, p);
+    int sy = y + agPhotonShiftY(index, p);
+    uint rowBytes = agPhotonRowBytes(index, p);
+    float raw = 0.0f;
+    switch (index) {
+        case 0: raw = agPhotonRawAt(f0, rowBytes, sx, sy, p); break;
+        case 1: raw = agPhotonRawAt(f1, rowBytes, sx, sy, p); break;
+        case 2: raw = agPhotonRawAt(f2, rowBytes, sx, sy, p); break;
+        case 3: raw = agPhotonRawAt(f3, rowBytes, sx, sy, p); break;
+        default: raw = agPhotonRawAt(f4, rowBytes, sx, sy, p); break;
+    }
+    float denominator = max(p.whiteLevel - p.blackLevel, 1.0f);
+    return clamp((raw - p.blackLevel) / denominator, 0.0f, 1.0f);
+}
+
+kernel void agPhotonBayerMerge(
+    device const ushort *frame0 [[buffer(0)]],
+    device const ushort *frame1 [[buffer(1)]],
+    device const ushort *frame2 [[buffer(2)]],
+    device const ushort *frame3 [[buffer(3)]],
+    device const ushort *frame4 [[buffer(4)]],
+    texture2d<half, access::write> merged [[texture(0)]],
+    constant AGPhotonBayerMergeParams &p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    float reference = agPhotonFrameAt(p.referenceIndex, x, y, p, frame0, frame1, frame2, frame3, frame4);
+    float referenceScale = agPhotonExposureScale(p.referenceIndex, p);
+    float referenceRadiance = reference * referenceScale;
+
+    float sum = 0.0f;
+    float sumWeight = 0.0f;
+    for (uint index = 0; index < p.frameCount; ++index) {
+        float sensorValue = agPhotonFrameAt(index, x, y, p, frame0, frame1, frame2, frame3, frame4);
+        float scale = max(agPhotonExposureScale(index, p), 0.0001f);
+        float radiance = sensorValue * scale;
+
+        // Reject samples near the black floor or saturation, where sensor information is weak.
+        float shadowConfidence = smoothstep(0.008f, 0.075f, sensorValue);
+        float highlightConfidence = 1.0f - smoothstep(0.88f, 0.995f, sensorValue);
+        float sensorConfidence = shadowConfidence * highlightConfidence;
+
+        // Approximate shot-noise variance after exposure normalization. Longer exposures
+        // contribute more strongly when the sample remains below the saturation shoulder.
+        float variance = max(sensorValue * scale * scale, 0.0005f);
+        float weight = sensorConfidence / variance;
+
+        if (index != p.referenceIndex && reference > 0.025f && reference < 0.965f) {
+            float difference = abs(radiance - referenceRadiance);
+            float threshold = p.ghostThreshold * max(referenceRadiance, 0.12f);
+            if (difference > threshold) {
+                weight *= 0.015f;
+            }
+        }
+
+        if (isfinite(weight) && isfinite(radiance) && weight > 0.0f) {
+            sum += radiance * weight;
+            sumWeight += weight;
+        }
+    }
+
+    float mergedValue = sumWeight > 1e-6f ? sum / sumWeight : referenceRadiance;
+    if (!isfinite(mergedValue) || mergedValue < 0.0f) mergedValue = max(referenceRadiance, 0.0f);
+    merged.write(half4(half(mergedValue), half(0.0f), half(0.0f), half(1.0f)), gid);
+}
+
+struct AGPhotonBayerDemosaicParams {
+    uint width;
+    uint height;
+    uint cfaPattern;
+    uint reserved;
+    float whiteBalanceR;
+    float whiteBalanceG;
+    float whiteBalanceB;
+    float matrix00;
+    float matrix01;
+    float matrix02;
+    float matrix10;
+    float matrix11;
+    float matrix12;
+    float matrix20;
+    float matrix21;
+    float matrix22;
+};
+
+static inline uint agPhotonCFAColour(int x, int y, uint pattern) {
+    uint px = uint((x % 2 + 2) % 2);
+    uint py = uint((y % 2 + 2) % 2);
+    if (pattern == 0u) { // RGGB
+        if (py == 0u) return px == 0u ? 0u : 1u;
+        return px == 0u ? 1u : 2u;
+    }
+    if (pattern == 1u) { // BGGR
+        if (py == 0u) return px == 0u ? 2u : 1u;
+        return px == 0u ? 1u : 0u;
+    }
+    if (pattern == 2u) { // GRBG
+        if (py == 0u) return px == 0u ? 1u : 0u;
+        return px == 0u ? 2u : 1u;
+    }
+    // GBRG
+    if (py == 0u) return px == 0u ? 1u : 2u;
+    return px == 0u ? 0u : 1u;
+}
+
+static inline float agPhotonBayerRead(
+    texture2d<half, access::read> bayer,
+    int x,
+    int y
+) {
+    int sx = clamp(x, 0, int(bayer.get_width()) - 1);
+    int sy = clamp(y, 0, int(bayer.get_height()) - 1);
+    return float(bayer.read(uint2(uint(sx), uint(sy))).r);
+}
+
+kernel void agPhotonBayerDemosaic(
+    texture2d<half, access::read> bayer [[texture(0)]],
+    texture2d<half, access::write> output [[texture(1)]],
+    constant AGPhotonBayerDemosaicParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    float center = agPhotonBayerRead(bayer, x, y);
+    float left = agPhotonBayerRead(bayer, x - 1, y);
+    float right = agPhotonBayerRead(bayer, x + 1, y);
+    float up = agPhotonBayerRead(bayer, x, y - 1);
+    float down = agPhotonBayerRead(bayer, x, y + 1);
+    float upperLeft = agPhotonBayerRead(bayer, x - 1, y - 1);
+    float upperRight = agPhotonBayerRead(bayer, x + 1, y - 1);
+    float lowerLeft = agPhotonBayerRead(bayer, x - 1, y + 1);
+    float lowerRight = agPhotonBayerRead(bayer, x + 1, y + 1);
+
+    uint site = agPhotonCFAColour(x, y, p.cfaPattern);
+    float red = center;
+    float green = center;
+    float blue = center;
+
+    if (site == 0u) { // Red photosite
+        green = 0.25f * (left + right + up + down);
+        blue = 0.25f * (upperLeft + upperRight + lowerLeft + lowerRight);
+    } else if (site == 2u) { // Blue photosite
+        blue = center;
+        green = 0.25f * (left + right + up + down);
+        red = 0.25f * (upperLeft + upperRight + lowerLeft + lowerRight);
+    } else { // Green photosite
+        green = center;
+        bool redIsHorizontal =
+            agPhotonCFAColour(x - 1, y, p.cfaPattern) == 0u ||
+            agPhotonCFAColour(x + 1, y, p.cfaPattern) == 0u;
+        if (redIsHorizontal) {
+            red = 0.5f * (left + right);
+            blue = 0.5f * (up + down);
+        } else {
+            red = 0.5f * (up + down);
+            blue = 0.5f * (left + right);
+        }
+    }
+
+    float3 cameraRGB = float3(
+        max(red * p.whiteBalanceR, 0.0f),
+        max(green * p.whiteBalanceG, 0.0f),
+        max(blue * p.whiteBalanceB, 0.0f)
+    );
+    float3 displayP3 = float3(
+        p.matrix00 * cameraRGB.r + p.matrix01 * cameraRGB.g + p.matrix02 * cameraRGB.b,
+        p.matrix10 * cameraRGB.r + p.matrix11 * cameraRGB.g + p.matrix12 * cameraRGB.b,
+        p.matrix20 * cameraRGB.r + p.matrix21 * cameraRGB.g + p.matrix22 * cameraRGB.b
+    );
+    if (!all(isfinite(displayP3))) displayP3 = cameraRGB;
+    displayP3 = max(displayP3, float3(0.0f));
+    output.write(half4(half3(displayP3), half(1.0f)), gid);
+}

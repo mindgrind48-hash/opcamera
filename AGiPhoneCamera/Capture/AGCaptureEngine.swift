@@ -4,10 +4,12 @@ import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 import UIKit
+import CoreVideo
 
 public struct AGCapturedFrameData: Sendable {
     public let processedData: Data?
     public let rawDNGData: Data?
+    public let bayerRawBuffer: AGBayerRAWBuffer?
     public let livePhotoMovieURL: URL?
     public let depthData: AVDepthData?
     public let portraitEffectsMatte: AVPortraitEffectsMatte?
@@ -27,6 +29,9 @@ public enum AGCaptureError: LocalizedError {
     case formatUnavailable(String)
     case focusLockTimedOut(Float)
     case encodingFailed
+    case bracketUnsupported
+    case bracketTimedOut
+    case bracketIncomplete(expected: Int, received: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -35,6 +40,9 @@ public enum AGCaptureError: LocalizedError {
         case .formatUnavailable(let msg): return msg
         case .focusLockTimedOut(let pos): return String(format: "Lens failed to confirm focus lock at %.2f.", pos)
         case .encodingFailed: return "Failed to encode image file."
+        case .bracketUnsupported: return "This camera format does not support a multi-frame exposure bracket."
+        case .bracketTimedOut: return "Exposure bracket timed out. The shutter has been released."
+        case .bracketIncomplete(let expected, let received): return "Exposure bracket incomplete: expected \(expected) frames, received \(received)."
         }
     }
 }
@@ -68,7 +76,7 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
 
         let settings: AVCapturePhotoSettings
         let availableRaw = photoOutput.availableRawPhotoPixelFormatTypes
-        let bayerType = availableRaw.first { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
+        let bayerType = availableRaw.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
         let proRAWType = availableRaw.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
 
         switch format {
@@ -195,6 +203,50 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Pure capability-gated bracket planner, also used by simulator unit tests.
+    /// RAW bursts keep an odd frame count so the centre slot is the EV-zero reference.
+    public static func validatedExposureBracketOffsets(
+        frameCount: Int,
+        spreadEV: Double,
+        maxBracketCount: Int,
+        requireOddCount: Bool
+    ) throws -> [Float] {
+        let minimum = requireOddCount ? 3 : 2
+        guard maxBracketCount >= minimum, spreadEV.isFinite else {
+            throw AGCaptureError.bracketUnsupported
+        }
+
+        // Bound RAW bursts to five frames for predictable peak memory on mobile devices.
+        var maximum = min(maxBracketCount, OPCameraTuningConfig.PhotonHDR.maximumBracketFrames)
+        if requireOddCount && maximum.isMultiple(of: 2) {
+            maximum -= 1
+        }
+        guard maximum >= minimum else { throw AGCaptureError.bracketUnsupported }
+
+        let requested = min(max(frameCount, minimum), maximum)
+        let count = requireOddCount && requested.isMultiple(of: 2) ? requested - 1 : requested
+        guard count >= minimum else { throw AGCaptureError.bracketUnsupported }
+
+        let safeSpread = min(max(abs(spreadEV), 0.5), 4.0)
+        let generated = AGMath.bracketEVOffsets(count: count, spreadEV: safeSpread)
+        // AGMath creates an odd, zero-centred sequence. When the hardware can only
+        // deliver an even count, drop the centre exposure and retain symmetric endpoints;
+        // never truncate one side of the highlight/shadow bracket.
+        let planned: [Float]
+        if count.isMultiple(of: 2) {
+            let half = count / 2
+            planned = Array(generated.prefix(half)) + Array(generated.suffix(half))
+        } else {
+            planned = generated
+        }
+        guard planned.count >= minimum,
+              planned.count <= maximum,
+              !requireOddCount || (!planned.count.isMultiple(of: 2) && abs(planned[planned.count / 2]) < 0.0001) else {
+            throw AGCaptureError.bracketUnsupported
+        }
+        return planned
+    }
+
     /// Captures a genuine multi-frame exposure bracket for IG Smart HDR Fusion, honoring requested 12/24/48MP resolution.
     public func captureExposureBracket(
         frameCount: Int,
@@ -203,14 +255,21 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         resolution: AGResolutionPreference = .balanced24MP,
         supportedDimensions: [CMVideoDimensions] = []
     ) async throws -> [AGCapturedFrameData] {
-        let offsets = AGMath.bracketEVOffsets(count: frameCount, spreadEV: spreadEV)
         let maxBracket = photoOutput.maxBracketedCapturePhotoCount
-        let trimmedOffsets = AGMath.trimBracketOffsetsBalanced(offsets, maxCount: max(1, maxBracket))
+        let trimmedOffsets = try Self.validatedExposureBracketOffsets(
+            frameCount: frameCount,
+            spreadEV: spreadEV,
+            maxBracketCount: maxBracket,
+            requireOddCount: preferRAW
+        )
         let bracketSettings: [AVCaptureAutoExposureBracketedStillImageSettings] = trimmedOffsets.map {
             AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0)
         }
 
-        let rawType = preferRAW ? photoOutput.availableRawPhotoPixelFormatTypes.first { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) } : nil
+        // Bracket settings require Bayer RAW, not simply a non-ProRAW value.
+        let rawType = preferRAW
+            ? photoOutput.availableRawPhotoPixelFormatTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+            : nil
         let processedFmt: [String: Any]? = rawType == nil
             ? [AVVideoCodecKey: photoOutput.availablePhotoCodecTypes.contains(.hevc) ? AVVideoCodecType.hevc : AVVideoCodecType.jpeg]
             : nil
@@ -231,19 +290,42 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         } else if ceiling.width > 0 && ceiling.height > 0 {
             settings.maxPhotoDimensions = ceiling
         }
-        settings.isLensStabilizationEnabled = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+        if photoOutput.isLensStabilizationDuringBracketedCaptureSupported {
+            settings.isLensStabilizationEnabled = true
+        }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let uniqueID = settings.uniqueID
-            let proxy = AGBracketCaptureDelegateProxy(
-                offsets: trimmedOffsets,
-                format: rawType != nil ? .bayerRAW : .heif
-            ) { [weak self] result in
-                self?.removeDelegate(id: uniqueID)
-                continuation.resume(with: result)
+        let lifecycle = AGBracketCaptureLifecycleBox()
+        let watchdog = DispatchWorkItem { lifecycle.expire() }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + .seconds(35),
+            execute: watchdog
+        )
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let uniqueID = settings.uniqueID
+                let proxy = AGBracketCaptureDelegateProxy(
+                    offsets: trimmedOffsets,
+                    format: rawType != nil ? .bayerRAW : .heif,
+                    onCaptureFinished: { [weak self] in
+                        self?.removeDelegate(id: uniqueID)
+                    }
+                ) { result in
+                    watchdog.cancel()
+                    lifecycle.markCompleted()
+                    continuation.resume(with: result)
+                }
+
+                // Cancellation or timeout may arrive before the continuation installs its
+                // delegate. In that case install() completes the continuation without starting
+                // an AVFoundation request.
+                guard lifecycle.install(proxy) else { return }
+                self.storeDelegate(proxy, id: uniqueID)
+                self.photoOutput.capturePhoto(with: settings, delegate: proxy)
             }
-            self.storeDelegate(proxy, id: uniqueID)
-            self.photoOutput.capturePhoto(with: settings, delegate: proxy)
+        } onCancel: {
+            watchdog.cancel()
+            lifecycle.cancel()
         }
     }
 
@@ -427,6 +509,7 @@ private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelega
     private let completion: (Result<AGCapturedFrameData, Error>) -> Void
     private var processedData: Data?
     private var rawData: Data?
+    private var bayerRawBuffer: AGBayerRAWBuffer?
     private var depthData: AVDepthData?
     private var portraitEffectsMatte: AVPortraitEffectsMatte?
     private var skinMatte: CIImage?
@@ -472,6 +555,7 @@ private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelega
 
         if photo.isRawPhoto {
             rawData = photo.fileDataRepresentation() ?? rawData
+            bayerRawBuffer = AGBayerRAWBuffer.copy(from: photo.pixelBuffer) ?? bayerRawBuffer
             return
         }
 
@@ -506,6 +590,7 @@ private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelega
         let frame = AGCapturedFrameData(
             processedData: processedData,
             rawDNGData: rawData,
+            bayerRawBuffer: bayerRawBuffer,
             livePhotoMovieURL: movieURL,
             depthData: depthData,
             portraitEffectsMatte: portraitEffectsMatte,
@@ -530,29 +615,45 @@ private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelega
 
 private final class AGBracketCaptureDelegateProxy: AGPhotoCaptureDelegateProxy {
     private let offsets: [Float]
-    private var frames: [AGCapturedFrameData] = []
     private let bracketCompletion: (Result<[AGCapturedFrameData], Error>) -> Void
-    private var finished = false
+    private let onCaptureFinished: () -> Void
+    private let stateLock = NSLock()
+    private var framesByPhotoCount: [Int: AGCapturedFrameData] = [:]
+    private var didCompleteRequest = false
+    private var didFinishCapture = false
 
-    init(offsets: [Float], format: AGCaptureFormat, completion: @escaping (Result<[AGCapturedFrameData], Error>) -> Void) {
+    init(
+        offsets: [Float],
+        format: AGCaptureFormat,
+        onCaptureFinished: @escaping () -> Void,
+        completion: @escaping (Result<[AGCapturedFrameData], Error>) -> Void
+    ) {
         self.offsets = offsets
+        self.onCaptureFinished = onCaptureFinished
         self.bracketCompletion = completion
         super.init(expectedFormat: format, wasFallback: false, fallbackNote: nil, exposureBiasUsed: 0) { _ in }
     }
 
     override func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error {
-            if !finished {
-                finished = true
-                bracketCompletion(.failure(error))
-            }
+            complete(.failure(error))
             return
         }
-        let idx = frames.count
-        let bias = idx < offsets.count ? offsets[idx] : 0
+
+        // AVCapturePhoto.photoCount is the 1-based result index for this request. Do not
+        // infer an exposure slot from callback arrival count.
+        let index = photo.photoCount - 1
+        guard offsets.indices.contains(index) else {
+            complete(.failure(AGCaptureError.formatUnavailable("Camera returned an out-of-range bracket photoCount.")))
+            return
+        }
+
+        let rawBuffer = photo.isRawPhoto ? AGBayerRAWBuffer.copy(from: photo.pixelBuffer) : nil
+        let rawData = photo.isRawPhoto ? photo.fileDataRepresentation() : nil
         let frame = AGCapturedFrameData(
             processedData: photo.isRawPhoto ? nil : photo.fileDataRepresentation(),
-            rawDNGData: photo.isRawPhoto ? photo.fileDataRepresentation() : nil,
+            rawDNGData: rawData,
+            bayerRawBuffer: rawBuffer,
             livePhotoMovieURL: nil,
             depthData: photo.depthData,
             portraitEffectsMatte: photo.portraitEffectsMatte,
@@ -563,18 +664,156 @@ private final class AGBracketCaptureDelegateProxy: AGPhotoCaptureDelegateProxy {
             formatUsed: expectedFormat,
             wasFallbackFromRAW: false,
             fallbackExplanation: nil,
-            exposureBiasUsed: bias
+            exposureBiasUsed: offsets[index]
         )
-        frames.append(frame)
+
+        stateLock.lock()
+        let duplicate = framesByPhotoCount[index] != nil
+        if !duplicate && !didCompleteRequest {
+            framesByPhotoCount[index] = frame
+        }
+        stateLock.unlock()
+
+        if duplicate {
+            complete(.failure(AGCaptureError.formatUnavailable("Camera returned a duplicate bracket photoCount.")))
+        }
     }
 
     override func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        guard !finished else { return }
-        finished = true
-        if let error {
-            bracketCompletion(.failure(error))
-        } else {
-            bracketCompletion(.success(frames))
+        stateLock.lock()
+        let shouldNotifyCaptureFinished = !didFinishCapture
+        didFinishCapture = true
+        let isAlreadyCompleted = didCompleteRequest
+        let received = framesByPhotoCount.count
+        let ordered = offsets.indices.compactMap { framesByPhotoCount[$0] }
+        stateLock.unlock()
+
+        if shouldNotifyCaptureFinished {
+            onCaptureFinished()
         }
+        guard !isAlreadyCompleted else { return }
+        if let error {
+            complete(.failure(error))
+            return
+        }
+
+        let expected = resolvedSettings.expectedPhotoCount
+        guard expected == offsets.count, ordered.count == expected, received == expected else {
+            complete(.failure(AGCaptureError.bracketIncomplete(expected: expected, received: received)))
+            return
+        }
+
+        // Keep every Bayer sample buffer for the mosaic merge, but retain the DNG container
+        // only for the centre exposure. This preserves an original RAW asset while avoiding
+        // holding three full DNG encodings in memory during the merge.
+        let hasCompleteBayerBurst = ordered.allSatisfy { $0.bayerRawBuffer != nil && $0.rawDNGData != nil }
+        let finalFrames: [AGCapturedFrameData]
+        if hasCompleteBayerBurst {
+            let centre = offsets.count / 2
+            finalFrames = ordered.enumerated().map { index, frame in
+                guard index != centre else { return frame }
+                return AGCapturedFrameData(
+                    processedData: frame.processedData,
+                    rawDNGData: nil,
+                    bayerRawBuffer: frame.bayerRawBuffer,
+                    livePhotoMovieURL: frame.livePhotoMovieURL,
+                    depthData: frame.depthData,
+                    portraitEffectsMatte: frame.portraitEffectsMatte,
+                    skinMatteCIImage: frame.skinMatteCIImage,
+                    hairMatteCIImage: frame.hairMatteCIImage,
+                    portraitMatteCIImage: frame.portraitMatteCIImage,
+                    metadata: frame.metadata,
+                    formatUsed: frame.formatUsed,
+                    wasFallbackFromRAW: frame.wasFallbackFromRAW,
+                    fallbackExplanation: frame.fallbackExplanation,
+                    exposureBiasUsed: frame.exposureBiasUsed
+                )
+            }
+        } else {
+            finalFrames = ordered
+        }
+        complete(.success(finalFrames))
+    }
+
+    func cancel() {
+        complete(.failure(AGCaptureError.captureCancelled))
+    }
+
+    func expire() {
+        complete(.failure(AGCaptureError.bracketTimedOut))
+    }
+
+    private func complete(_ result: Result<[AGCapturedFrameData], Error>) {
+        stateLock.lock()
+        guard !didCompleteRequest else {
+            stateLock.unlock()
+            return
+        }
+        didCompleteRequest = true
+        stateLock.unlock()
+        bracketCompletion(result)
+    }
+}
+
+private final class AGBracketCaptureLifecycleBox: @unchecked Sendable {
+    private enum State {
+        case pending
+        case cancelled
+        case timedOut
+        case completed
+    }
+
+    private let lock = NSLock()
+    private var state: State = .pending
+    private var proxy: AGBracketCaptureDelegateProxy?
+
+    func install(_ newProxy: AGBracketCaptureDelegateProxy) -> Bool {
+        lock.lock()
+        proxy = newProxy
+        let current = state
+        lock.unlock()
+
+        switch current {
+        case .pending:
+            return true
+        case .cancelled:
+            newProxy.cancel()
+            return false
+        case .timedOut:
+            newProxy.expire()
+            return false
+        case .completed:
+            return false
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        guard case .pending = state else {
+            lock.unlock()
+            return
+        }
+        state = .cancelled
+        let currentProxy = proxy
+        lock.unlock()
+        currentProxy?.cancel()
+    }
+
+    func expire() {
+        lock.lock()
+        guard case .pending = state else {
+            lock.unlock()
+            return
+        }
+        state = .timedOut
+        let currentProxy = proxy
+        lock.unlock()
+        currentProxy?.expire()
+    }
+
+    func markCompleted() {
+        lock.lock()
+        state = .completed
+        lock.unlock()
     }
 }

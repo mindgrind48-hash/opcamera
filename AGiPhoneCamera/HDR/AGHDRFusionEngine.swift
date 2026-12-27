@@ -32,6 +32,21 @@ public struct AGHDRFusionResult: Sendable {
     public let fusedFrameCount: Int
     public let alignedFrames: Int
     public let ghostRejectedPixelRatio: Double
+    public let usedBayerMosaicMerge: Bool
+
+    public init(
+        image: CIImage,
+        fusedFrameCount: Int,
+        alignedFrames: Int,
+        ghostRejectedPixelRatio: Double,
+        usedBayerMosaicMerge: Bool = false
+    ) {
+        self.image = image
+        self.fusedFrameCount = fusedFrameCount
+        self.alignedFrames = alignedFrames
+        self.ghostRejectedPixelRatio = ghostRejectedPixelRatio
+        self.usedBayerMosaicMerge = usedBayerMosaicMerge
+    }
 }
 
 public final class AGHDRFusionEngine: @unchecked Sendable {
@@ -156,11 +171,28 @@ public final class AGHDRFusionEngine: @unchecked Sendable {
         height: Int,
         options: AGHDRFusionOptions
     ) -> (bytes: [UInt8], ghostRatio: Double) {
+        guard width > 0, height > 0,
+              width <= Int.max / height else {
+            return ([], 0)
+        }
         let count = width * height
+        guard count <= Int.max / 4,
+              !buffers.isEmpty,
+              buffers.allSatisfy({ $0.count >= count * 4 }) else {
+            return ([], 0)
+        }
         let safeRef = AGMath.clamp(referenceIndex, min: 0, max: buffers.count - 1)
         let ref = buffers[safeRef]
         var out = [UInt8](repeating: 255, count: count * 4)
-        let twoSigma2 = 2.0 * options.wellExposedSigma * options.wellExposedSigma
+        // Publicly mutable fusion options must not allow zero/NaN sigma to inject Inf/NaN
+        // into the weight calculation, which later becomes an invalid UInt8 conversion.
+        let sigma = options.wellExposedSigma.isFinite
+            ? AGMath.clamp(options.wellExposedSigma, min: 0.02, max: 1.0)
+            : 0.22
+        let twoSigma2 = max(2.0 * sigma * sigma, 1e-6)
+        let ghostThreshold = options.ghostThreshold.isFinite
+            ? AGMath.clamp(options.ghostThreshold, min: 0.01, max: 1.0)
+            : 0.22
         var ghostPixels = 0
 
         // Estimate each frame's global exposure ratio relative to the reference frame via median sampling.
@@ -234,7 +266,7 @@ public final class AGHDRFusionEngine: @unchecked Sendable {
                     if options.enableGhostRejection && f != safeRef {
                         if refLuma > 0.06 && refLuma < 0.94 {
                             let predicted = AGMath.clamp(refLuma * frameScales[f], min: 0.0, max: 1.0)
-                            if abs(lum - predicted) > options.ghostThreshold {
+                            if abs(lum - predicted) > ghostThreshold {
                                 weight *= 0.02
                                 pixelRejected = true
                             }

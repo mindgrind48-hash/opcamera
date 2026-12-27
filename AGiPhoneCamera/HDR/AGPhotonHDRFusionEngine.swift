@@ -2,24 +2,21 @@ import Foundation
 import CoreImage
 import ImageIO
 
-/// Clean-room iOS RAW-burst HDR implementation informed by public computational-photography
-/// architecture research. This file does not contain or port PhotonCamera GPL source code.
+/// Clean-room iOS RAW burst HDR. No GPL-3.0 PhotonCamera source or binaries are used.
 ///
-/// Pipeline:
-/// 1. Develop each Bayer DNG with CIRAWFilter while keeping sharpening/denoising conservative.
-/// 2. Compensate each developed image by the inverse of its capture exposure-bias delta.
-/// 3. Put the frame closest to 0 EV in the centre for stable reference-based registration.
-/// 4. Reuse OPcamera's Vision translational registration and 16-bit Metal exposure/ghost fusion.
-///
-/// This is a RAW-developed image fusion pipeline, not a Bayer-mosaic-domain merger or a direct
-/// port of PhotonCamera's Android Halide/Vulkan implementation.
+/// Preferred path: read camera-delivered Bayer RAW pixel buffers, normalize black/white levels,
+/// align CFA-preserving translations, robustly merge exposure-normalized mosaic samples on Metal,
+/// then demosaic and apply DNG white-balance/color calibration. Unsupported Bayer layouts use
+/// the clearly separated CIRAWFilter-develop-then-RGB-fusion compatibility path below.
 public final class AGPhotonHDRFusionEngine: @unchecked Sendable {
     private let rawEngine: AGRAWEngine
     private let fusionEngine: AGHDRFusionEngine
+    private let bayerProcessor: AGPhotonBayerMetalProcessor
 
     public init(renderer: AGMetalRenderer) {
         self.rawEngine = AGRAWEngine()
         self.fusionEngine = AGHDRFusionEngine(renderer: renderer)
+        self.bayerProcessor = AGPhotonBayerMetalProcessor(renderer: renderer)
     }
 
     /// EV adjustment required to map one bracket frame onto the reference exposure.
@@ -63,15 +60,27 @@ public final class AGPhotonHDRFusionEngine: @unchecked Sendable {
         return (shutter, iso)
     }
 
-    /// Develops and fuses a RAW bracket. Returns nil if any frame lacks Bayer RAW data
-    /// or RAW development fails, allowing the caller to select an explicitly labelled fallback.
+    /// Prefers Bayer-mosaic RAW fusion. Unsupported pixel-buffer layouts use the
+    /// explicitly labelled CIRAWFilter-developed RGB compatibility path.
     public func fuseRAWBracket(
         _ frames: [AGCapturedFrameData],
         level: AGHDRLevel
     ) -> AGHDRFusionResult? {
-        guard frames.count >= 2,
-              frames.allSatisfy({ $0.rawDNGData != nil }),
-              level != .off else {
+        guard frames.count >= 2, frames.count <= OPCameraTuningConfig.PhotonHDR.maximumBracketFrames, level != .off else {
+            return nil
+        }
+
+        // Prefer a true Bayer-mosaic merge. The data is read from AVCapturePhoto.pixelBuffer
+        // and merged before demosaicing; no CIRAWFilter-produced RGB frames enter this path.
+        if frames.allSatisfy({ $0.bayerRawBuffer != nil }),
+           let mosaicFusion = bayerProcessor.fuse(frames) {
+            return mosaicFusion
+        }
+
+        // Compatibility path for RAW formats whose CVPixelBuffer layout isn't one of the
+        // supported 14-bit Bayer patterns. Keep the label and algorithm honest: CIRAWFilter
+        // develops each DNG first, and the existing 16-bit RGB fusion operates afterwards.
+        guard frames.allSatisfy({ $0.rawDNGData != nil }) else {
             return nil
         }
 

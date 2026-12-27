@@ -743,13 +743,22 @@ public final class AppState: ObservableObject {
                     if cap.resolution != .standard12MP {
                         showToast("Photon HDR uses a 12MP RAW bracket for memory safety.")
                     }
-                    let bracketFrames = try await captureEngine.captureExposureBracket(
-                        frameCount: 3,
-                        spreadEV: config.hdrLevel.bracketSpreadEV,
-                        preferRAW: true,
-                        resolution: .standard12MP,
-                        supportedDimensions: supportedDims
-                    )
+                    let bracketFrames: [AGCapturedFrameData]
+                    do {
+                        bracketFrames = try await captureEngine.captureExposureBracket(
+                            frameCount: 3,
+                            spreadEV: config.hdrLevel.bracketSpreadEV,
+                            preferRAW: true,
+                            resolution: .standard12MP,
+                            supportedDimensions: supportedDims
+                        )
+                    } catch {
+                        // A lens/active format may advertise no supported bracket at all.
+                        // Preserve shutter usability by falling through to a single capture.
+                        bracketFrames = []
+                        lastCaptureNotice = "Photon HDR unavailable: \(error.localizedDescription). Captured a single photo instead."
+                        showToast(lastCaptureNotice ?? "Photon HDR unavailable. Captured a single photo instead.")
+                    }
                     let midIdx = bracketFrames.count / 2
                     if !bracketFrames.isEmpty {
                         primaryCaptured = bracketFrames[midIdx]
@@ -758,7 +767,12 @@ public final class AppState: ObservableObject {
                     if let fused = photonHDREngine.fuseRAWBracket(bracketFrames, level: config.hdrLevel) {
                         hdrFusedCI = fused.image
                         hdrCountLabel = " · Photon RAW HDR \(fused.fusedFrameCount)f"
-                        hdrGroupLabel = "Photon HDR · Bayer RAW (\(fused.fusedFrameCount) frames)"
+                        if fused.usedBayerMosaicMerge {
+                            hdrGroupLabel = "Photon HDR · Bayer RAW mosaic (\(fused.fusedFrameCount) frames)"
+                        } else {
+                            hdrGroupLabel = "Photon HDR · RAW-developed compatibility fallback (\(fused.fusedFrameCount) frames)"
+                            showToast("This camera path did not provide a supported Bayer pixel buffer; Photon HDR developed the DNG frames before fusion.")
+                        }
                     } else {
                         // Some lenses/front-camera configurations expose no Bayer RAW bracket.
                         // Fall back explicitly to processed-frame fusion, never label it RAW HDR.

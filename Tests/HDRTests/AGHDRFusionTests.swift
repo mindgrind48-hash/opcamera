@@ -131,6 +131,38 @@ final class AGHDRFusionTests: XCTestCase {
         XCTAssertLessThan(ghostPx, 150, "Rejected ghost pixel should remain near static reference luminance")
     }
 
+    func testFusionOptionsWithZeroOrNonFiniteSigmaRemainFinite() {
+        let w = 8
+        let h = 8
+        let a = makeSolid(count: w * h, val: 96)
+        let b = makeSolid(count: w * h, val: 128)
+        var options = AGHDRFusionOptions(level: .medium)
+        options.wellExposedSigma = 0
+        options.ghostThreshold = .nan
+
+        let result = AGHDRFusionEngine.fuseRGBA8Buffers(
+            [a, b],
+            referenceIndex: 0,
+            width: w,
+            height: h,
+            options: options
+        )
+        XCTAssertEqual(result.bytes.count, w * h * 4)
+        XCTAssertTrue(result.bytes.allSatisfy { $0 <= 255 })
+    }
+
+    func testFusionRejectsTruncatedBuffersWithoutIndexingPastEnd() {
+        let result = AGHDRFusionEngine.fuseRGBA8Buffers(
+            [[0, 0, 0, 255]],
+            referenceIndex: 0,
+            width: 16,
+            height: 16,
+            options: AGHDRFusionOptions(level: .medium)
+        )
+        XCTAssertTrue(result.bytes.isEmpty)
+        XCTAssertEqual(result.ghostRatio, 0)
+    }
+
     private func makeSolid(count: Int, val: UInt8) -> [UInt8] {
         var bytes = [UInt8](repeating: 255, count: count * 4)
         for i in 0..<count {

@@ -2,7 +2,7 @@ name: OPcamera iOS Build
 
 on:
   push:
-    branches: [ main, feature/portrait-skin-gcam-core ]
+    branches: [ main, feature/portrait-skin-gcam-core, feature/photon-raw-hdr-engine ]
     tags: [ "v*" ]
   pull_request:
     branches: [ main ]
