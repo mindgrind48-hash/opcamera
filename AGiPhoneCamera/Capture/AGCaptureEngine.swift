@@ -1,0 +1,548 @@
+import Foundation
+import AVFoundation
+import CoreImage
+import ImageIO
+import UniformTypeIdentifiers
+import UIKit
+
+public struct AGCapturedFrameData: Sendable {
+    public let processedData: Data?
+    public let rawDNGData: Data?
+    public let livePhotoMovieURL: URL?
+    public let depthData: AVDepthData?
+    public let portraitEffectsMatte: AVPortraitEffectsMatte?
+    public let skinMatteCIImage: CIImage?
+    public let hairMatteCIImage: CIImage?
+    public let portraitMatteCIImage: CIImage?
+    public let metadata: [String: Any]
+    public let formatUsed: AGCaptureFormat
+    public let wasFallbackFromRAW: Bool
+    public let fallbackExplanation: String?
+    public let exposureBiasUsed: Float
+}
+
+public enum AGCaptureError: LocalizedError {
+    case noActiveOutput
+    case captureCancelled
+    case formatUnavailable(String)
+    case focusLockTimedOut(Float)
+    case encodingFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .noActiveOutput: return "Camera output is not ready."
+        case .captureCancelled: return "Capture was cancelled."
+        case .formatUnavailable(let msg): return msg
+        case .focusLockTimedOut(let pos): return String(format: "Lens failed to confirm focus lock at %.2f.", pos)
+        case .encodingFailed: return "Failed to encode image file."
+        }
+    }
+}
+
+public final class AGCaptureEngine: NSObject, @unchecked Sendable {
+    private let photoOutput: AVCapturePhotoOutput
+    private var activeDelegates: [Int64: AGPhotoCaptureDelegateProxy] = [:]
+    private let lock = NSLock()
+    private var timerTask: Task<Void, Never>?
+
+    public init(photoOutput: AVCapturePhotoOutput) {
+        self.photoOutput = photoOutput
+        super.init()
+    }
+
+    /// Captures a single photo respecting user format, resolution, flash, Live Photo, and zero-shutter-lag settings.
+    /// Explicitly reports when Bayer RAW / ProRAW falls back to processed capture rather than substituting silently.
+    public func capturePhoto(
+        format: AGCaptureFormat,
+        resolution: AGResolutionPreference,
+        flashMode: AGFlashMode,
+        livePhoto: Bool,
+        zeroShutterLag: Bool,
+        enableDepth: Bool,
+        embedSemanticMattes: Bool = false,
+        supportedDimensions: [CMVideoDimensions] = []
+    ) async throws -> AGCapturedFrameData {
+        var resolvedFormat = format
+        var fellBack = false
+        var fallbackNote: String?
+
+        let settings: AVCapturePhotoSettings
+        let availableRaw = photoOutput.availableRawPhotoPixelFormatTypes
+        let bayerType = availableRaw.first { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
+        let proRAWType = availableRaw.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
+
+        switch format {
+        case .bayerRAW:
+            if let bayer = bayerType {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: bayer)
+            } else if let pro = proRAWType {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: pro)
+                resolvedFormat = .proRAW
+                fellBack = true
+                fallbackNote = "Bayer RAW unavailable on this lens/format; captured Apple ProRAW DNG instead."
+            } else {
+                settings = makeProcessedSettings(codec: .hevc)
+                resolvedFormat = .heif
+                fellBack = true
+                fallbackNote = "RAW unavailable on this lens/format; captured processed HEIF."
+            }
+        case .proRAW:
+            if let pro = proRAWType, photoOutput.isAppleProRAWEnabled {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: pro)
+            } else if let bayer = bayerType {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: bayer)
+                resolvedFormat = .bayerRAW
+                fellBack = true
+                fallbackNote = "Apple ProRAW unavailable; captured Bayer RAW DNG instead."
+            } else {
+                settings = makeProcessedSettings(codec: .hevc)
+                resolvedFormat = .heif
+                fellBack = true
+                fallbackNote = "ProRAW unavailable on this lens/format; captured processed HEIF."
+            }
+        case .rawPlusHEIF:
+            if let raw = bayerType ?? proRAWType {
+                let processedFormat: [String: Any] = photoOutput.availablePhotoCodecTypes.contains(.hevc)
+                    ? [AVVideoCodecKey: AVVideoCodecType.hevc]
+                    : [AVVideoCodecKey: AVVideoCodecType.jpeg]
+                settings = AVCapturePhotoSettings(rawPixelFormatType: raw, processedFormat: processedFormat)
+            } else {
+                settings = makeProcessedSettings(codec: .hevc)
+                resolvedFormat = .heif
+                fellBack = true
+                fallbackNote = "RAW+HEIF unavailable on this lens; captured HEIF only."
+            }
+        case .jpeg:
+            settings = makeProcessedSettings(codec: .jpeg)
+        case .tiff:
+            settings = makeProcessedSettings(codec: .hevc) // Re-encoded losslessly to TIFF via ImageIO in AGPhotoLibraryEngine
+        case .heif:
+            settings = makeProcessedSettings(codec: .hevc)
+        }
+
+        // Flash mapping
+        switch flashMode {
+        case .off, .torch: settings.flashMode = .off
+        case .auto: settings.flashMode = photoOutput.supportedFlashModes.contains(.auto) ? .auto : .off
+        case .on: settings.flashMode = photoOutput.supportedFlashModes.contains(.on) ? .on : .off
+        }
+
+        // Bug #1 fix: actually apply requested 12MP / 24MP / 48MP resolution to `settings.maxPhotoDimensions`!
+        let ceiling = photoOutput.maxPhotoDimensions
+        if let targetDims = AGCapabilityManager.bestPhotoDimensions(
+            from: supportedDimensions,
+            preference: resolution,
+            outputCeiling: ceiling
+        ) {
+            settings.maxPhotoDimensions = targetDims
+        } else if ceiling.width > 0 && ceiling.height > 0 {
+            settings.maxPhotoDimensions = ceiling
+        }
+
+        // Quality prioritization
+        settings.photoQualityPrioritization = zeroShutterLag && !format.isRAW ? .speed : photoOutput.maxPhotoQualityPrioritization
+
+        // Depth, PortraitEffectsMatte & semantic mattes (critical for native Apple Photos Depth/ƒ slider & Styles 3!)
+        // Never request semantic/portrait mattes on RAW/JPEG settings to avoid AVFoundation exceptions.
+        let allowMattes = !resolvedFormat.isRAW && resolvedFormat != .jpeg
+        if allowMattes && (enableDepth || embedSemanticMattes) {
+            if enableDepth && photoOutput.isDepthDataDeliverySupported && photoOutput.isDepthDataDeliveryEnabled {
+                settings.isDepthDataDeliveryEnabled = true
+                settings.embedsDepthDataInPhoto = true
+            }
+            if enableDepth && photoOutput.isPortraitEffectsMatteDeliverySupported && photoOutput.isPortraitEffectsMatteDeliveryEnabled {
+                settings.isPortraitEffectsMatteDeliveryEnabled = true
+                settings.embedsPortraitEffectsMatteInPhoto = true
+            }
+            let mattes = photoOutput.enabledSemanticSegmentationMatteTypes
+            if !mattes.isEmpty {
+                settings.enabledSemanticSegmentationMatteTypes = mattes
+            }
+        }
+
+        // Live Photo movie (only compatible with non-RAW single captures)
+        if livePhoto && !format.isRAW && photoOutput.isLivePhotoCaptureEnabled {
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ag_live_\(UUID().uuidString).mov")
+            settings.livePhotoMovieFileURL = tempURL
+        }
+
+        let targetFormat = resolvedFormat
+        let didFallback = fellBack
+        let note = fallbackNote
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let uniqueID = settings.uniqueID
+            let proxy = AGPhotoCaptureDelegateProxy(
+                expectedFormat: targetFormat,
+                wasFallback: didFallback,
+                fallbackNote: note,
+                exposureBiasUsed: 0
+            ) { [weak self] result in
+                self?.removeDelegate(id: uniqueID)
+                continuation.resume(with: result)
+            }
+            self.storeDelegate(proxy, id: uniqueID)
+            self.photoOutput.capturePhoto(with: settings, delegate: proxy)
+        }
+    }
+
+    /// Captures a genuine multi-frame exposure bracket for IG Smart HDR Fusion, honoring requested 12/24/48MP resolution.
+    public func captureExposureBracket(
+        frameCount: Int,
+        spreadEV: Double,
+        preferRAW: Bool,
+        resolution: AGResolutionPreference = .balanced24MP,
+        supportedDimensions: [CMVideoDimensions] = []
+    ) async throws -> [AGCapturedFrameData] {
+        let offsets = AGMath.bracketEVOffsets(count: frameCount, spreadEV: spreadEV)
+        let maxBracket = photoOutput.maxBracketedCapturePhotoCount
+        let trimmedOffsets = AGMath.trimBracketOffsetsBalanced(offsets, maxCount: max(1, maxBracket))
+        let bracketSettings: [AVCaptureAutoExposureBracketedStillImageSettings] = trimmedOffsets.map {
+            AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0)
+        }
+
+        let rawType = preferRAW ? photoOutput.availableRawPhotoPixelFormatTypes.first { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) } : nil
+        let processedFmt: [String: Any]? = rawType == nil
+            ? [AVVideoCodecKey: photoOutput.availablePhotoCodecTypes.contains(.hevc) ? AVVideoCodecType.hevc : AVVideoCodecType.jpeg]
+            : nil
+
+        let settings = AVCapturePhotoBracketSettings(
+            rawPixelFormatType: rawType ?? 0,
+            processedFormat: processedFmt,
+            bracketedSettings: bracketSettings
+        )
+        // Bug #4 fix: apply requested 12/24/48MP resolution to exposure brackets too!
+        let ceiling = photoOutput.maxPhotoDimensions
+        if let targetDims = AGCapabilityManager.bestPhotoDimensions(
+            from: supportedDimensions,
+            preference: resolution,
+            outputCeiling: ceiling
+        ) {
+            settings.maxPhotoDimensions = targetDims
+        } else if ceiling.width > 0 && ceiling.height > 0 {
+            settings.maxPhotoDimensions = ceiling
+        }
+        settings.isLensStabilizationEnabled = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let uniqueID = settings.uniqueID
+            let proxy = AGBracketCaptureDelegateProxy(
+                offsets: trimmedOffsets,
+                format: rawType != nil ? .bayerRAW : .heif
+            ) { [weak self] result in
+                self?.removeDelegate(id: uniqueID)
+                continuation.resume(with: result)
+            }
+            self.storeDelegate(proxy, id: uniqueID)
+            self.photoOutput.capturePhoto(with: settings, delegate: proxy)
+        }
+    }
+
+    /// Pure focus-bracket execution engine (unit-testable without real camera hardware).
+    /// Retries focus lock once per step, throws `AGCaptureError.focusLockTimedOut` if unconfirmed,
+    /// and ALWAYS calls `restoreAutoFocus()` on success, failure, or cancellation.
+    public static func runFocusBracketSequence<Frame>(
+        steps: Int,
+        nearPosition: Float = 0.08,
+        farPosition: Float = 0.92,
+        dampingNanoseconds: UInt64 = 180_000_000,
+        setFocus: (Float) async -> Bool,
+        captureFrame: () async throws -> Frame,
+        restoreAutoFocus: () async -> Void
+    ) async throws -> [Frame] {
+        let safeSteps = max(2, min(steps, 12))
+        var results: [Frame] = []
+        do {
+            for i in 0..<safeSteps {
+                try Task.checkCancellation()
+                let t = Float(i) / Float(safeSteps - 1)
+                let pos = nearPosition + (farPosition - nearPosition) * t
+                var confirmed = await setFocus(pos)
+                if !confirmed {
+                    try Task.checkCancellation()
+                    confirmed = await setFocus(pos)
+                }
+                guard confirmed else {
+                    throw AGCaptureError.focusLockTimedOut(pos)
+                }
+                try Task.checkCancellation()
+                if dampingNanoseconds > 0 {
+                    try await Task.sleep(nanoseconds: dampingNanoseconds)
+                }
+                try Task.checkCancellation()
+                results.append(try await captureFrame())
+            }
+            await restoreAutoFocus()
+            return results
+        } catch {
+            await restoreAutoFocus()
+            throw error
+        }
+    }
+
+    /// Captures a focus-bracket sequence stepping `lensPosition` from `near` to `far`,
+    /// honoring active-format `supportedDimensions` so frames stay at 12MP (avoiding 48MP Jetsam spikes)
+    /// and always restoring autofocus even if any capture throws an error.
+    public func captureFocusBracket(
+        cameraEngine: AGCameraEngine,
+        steps: Int,
+        nearPosition: Float = 0.08,
+        farPosition: Float = 0.92,
+        supportedDimensions: [CMVideoDimensions] = []
+    ) async throws -> [AGCapturedFrameData] {
+        let resolvedDims = supportedDimensions.isEmpty
+            ? await cameraEngine.currentSupportedMaxPhotoDimensions()
+            : supportedDimensions
+        return try await Self.runFocusBracketSequence(
+            steps: steps,
+            nearPosition: nearPosition,
+            farPosition: farPosition,
+            setFocus: { pos in await cameraEngine.setManualFocusAndWait(lensPosition: pos) },
+            captureFrame: {
+                try await self.capturePhoto(
+                    format: .heif,
+                    resolution: .standard12MP,
+                    flashMode: .off,
+                    livePhoto: false,
+                    zeroShutterLag: false,
+                    enableDepth: false,
+                    supportedDimensions: resolvedDims
+                )
+            },
+            restoreAutoFocus: { await cameraEngine.setAutoFocus() }
+        )
+    }
+
+    /// Inspects actual EXIF-oriented pixel dimensions directly from encoded image bytes
+    /// without decoding the full bitmap (used for exact crop/depth-alignment decisions!).
+    public static func imageDimensions(from data: Data) -> CGSize? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else {
+            return nil
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        // EXIF orientations 5, 6, 7, 8 rotate the pixel buffer by 90°/270°
+        if orientation >= 5 && orientation <= 8 {
+            return CGSize(width: h, height: w)
+        }
+        return CGSize(width: w, height: h)
+    }
+
+    /// Encodes a `CGImage` to TIFF / JPEG / HEIF bytes via `ImageIO`, preserving colour space, metadata,
+    /// and (when provided on HEIC) `AVDepthData` + `AVPortraitEffectsMatte` auxiliary data so Apple Photos
+    /// keeps editable Portrait Depth (`ƒ`) controls!
+    public static func encodeImage(
+        _ cgImage: CGImage,
+        as format: AGCaptureFormat,
+        metadata: [String: Any] = [:],
+        quality: Double = 0.95,
+        depthData: AVDepthData? = nil,
+        portraitEffectsMatte: AVPortraitEffectsMatte? = nil
+    ) -> Data? {
+        let utType: UTType
+        switch format {
+        case .tiff: utType = .tiff
+        case .jpeg: utType = .jpeg
+        case .heif, .rawPlusHEIF, .bayerRAW, .proRAW: utType = .heic
+        }
+        let mutable = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutable, utType.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        var props = metadata
+        if format == .jpeg || format == .heif {
+            props[kCGImageDestinationLossyCompressionQuality as String] = AGMath.clamp(quality, min: 0.4, max: 1.0)
+        }
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+
+        if utType == .heic {
+            if let depthData {
+                var auxType: NSString?
+                if let info = depthData.dictionaryRepresentation(forAuxiliaryDataType: &auxType), let auxType {
+                    CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, info as CFDictionary)
+                }
+            }
+            if let portraitEffectsMatte {
+                var auxType: NSString?
+                if let info = portraitEffectsMatte.dictionaryRepresentation(forAuxiliaryDataType: &auxType), let auxType {
+                    CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, info as CFDictionary)
+                }
+            }
+        }
+
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return mutable as Data
+    }
+
+    public func cancelPendingTimer() {
+        timerTask?.cancel()
+        timerTask = nil
+    }
+
+    private func makeProcessedSettings(codec: AVVideoCodecType) -> AVCapturePhotoSettings {
+        if photoOutput.availablePhotoCodecTypes.contains(codec) {
+            return AVCapturePhotoSettings(format: [AVVideoCodecKey: codec])
+        }
+        return AVCapturePhotoSettings()
+    }
+
+    private func storeDelegate(_ delegate: AGPhotoCaptureDelegateProxy, id: Int64) {
+        lock.lock()
+        activeDelegates[id] = delegate
+        lock.unlock()
+    }
+
+    private func removeDelegate(id: Int64) {
+        lock.lock()
+        activeDelegates.removeValue(forKey: id)
+        lock.unlock()
+    }
+}
+
+// MARK: - Delegate Proxies
+
+private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelegate {
+    let expectedFormat: AGCaptureFormat
+    let wasFallback: Bool
+    let fallbackNote: String?
+    let exposureBiasUsed: Float
+    private let completion: (Result<AGCapturedFrameData, Error>) -> Void
+    private var processedData: Data?
+    private var rawData: Data?
+    private var depthData: AVDepthData?
+    private var portraitEffectsMatte: AVPortraitEffectsMatte?
+    private var skinMatte: CIImage?
+    private var hairMatte: CIImage?
+    private var portraitMatteCI: CIImage?
+    private var metadata: [String: Any] = [:]
+    private var movieURL: URL?
+    private var didFinish = false
+
+    init(
+        expectedFormat: AGCaptureFormat,
+        wasFallback: Bool,
+        fallbackNote: String?,
+        exposureBiasUsed: Float,
+        completion: @escaping (Result<AGCapturedFrameData, Error>) -> Void
+    ) {
+        self.expectedFormat = expectedFormat
+        self.wasFallback = wasFallback
+        self.fallbackNote = fallbackNote
+        self.exposureBiasUsed = exposureBiasUsed
+        self.completion = completion
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if let error {
+            finish(.failure(error))
+            return
+        }
+        metadata = photo.metadata
+        depthData = photo.depthData
+        portraitEffectsMatte = photo.portraitEffectsMatte
+        if let pm = photo.portraitEffectsMatte {
+            portraitMatteCI = CIImage(cvPixelBuffer: pm.mattingImage)
+        }
+        if let sm = photo.semanticSegmentationMatte(for: .skin) {
+            skinMatte = CIImage(cvPixelBuffer: sm.mattingImage)
+        }
+        if let hm = photo.semanticSegmentationMatte(for: .hair) {
+            hairMatte = CIImage(cvPixelBuffer: hm.mattingImage)
+        }
+        if photo.isRawPhoto {
+            rawData = photo.fileDataRepresentation()
+        } else {
+            processedData = photo.fileDataRepresentation()
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL, duration: CMTime, photoDisplayTime: CMTime, resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        if error == nil {
+            movieURL = outputFileURL
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        if let error {
+            finish(.failure(error))
+            return
+        }
+        let frame = AGCapturedFrameData(
+            processedData: processedData,
+            rawDNGData: rawData,
+            livePhotoMovieURL: movieURL,
+            depthData: depthData,
+            portraitEffectsMatte: portraitEffectsMatte,
+            skinMatteCIImage: skinMatte,
+            hairMatteCIImage: hairMatte,
+            portraitMatteCIImage: portraitMatteCI,
+            metadata: metadata,
+            formatUsed: expectedFormat,
+            wasFallbackFromRAW: wasFallback,
+            fallbackExplanation: fallbackNote,
+            exposureBiasUsed: exposureBiasUsed
+        )
+        finish(.success(frame))
+    }
+
+    fileprivate func finish(_ result: Result<AGCapturedFrameData, Error>) {
+        guard !didFinish else { return }
+        didFinish = true
+        completion(result)
+    }
+}
+
+private final class AGBracketCaptureDelegateProxy: AGPhotoCaptureDelegateProxy {
+    private let offsets: [Float]
+    private var frames: [AGCapturedFrameData] = []
+    private let bracketCompletion: (Result<[AGCapturedFrameData], Error>) -> Void
+    private var finished = false
+
+    init(offsets: [Float], format: AGCaptureFormat, completion: @escaping (Result<[AGCapturedFrameData], Error>) -> Void) {
+        self.offsets = offsets
+        self.bracketCompletion = completion
+        super.init(expectedFormat: format, wasFallback: false, fallbackNote: nil, exposureBiasUsed: 0) { _ in }
+    }
+
+    override func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if let error {
+            if !finished {
+                finished = true
+                bracketCompletion(.failure(error))
+            }
+            return
+        }
+        let idx = frames.count
+        let bias = idx < offsets.count ? offsets[idx] : 0
+        let frame = AGCapturedFrameData(
+            processedData: photo.isRawPhoto ? nil : photo.fileDataRepresentation(),
+            rawDNGData: photo.isRawPhoto ? photo.fileDataRepresentation() : nil,
+            livePhotoMovieURL: nil,
+            depthData: photo.depthData,
+            portraitEffectsMatte: photo.portraitEffectsMatte,
+            skinMatteCIImage: photo.semanticSegmentationMatte(for: .skin).map { CIImage(cvPixelBuffer: $0.mattingImage) },
+            hairMatteCIImage: photo.semanticSegmentationMatte(for: .hair).map { CIImage(cvPixelBuffer: $0.mattingImage) },
+            portraitMatteCIImage: photo.portraitEffectsMatte.map { CIImage(cvPixelBuffer: $0.mattingImage) },
+            metadata: photo.metadata,
+            formatUsed: expectedFormat,
+            wasFallbackFromRAW: false,
+            fallbackExplanation: nil,
+            exposureBiasUsed: bias
+        )
+        frames.append(frame)
+    }
+
+    override func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        guard !finished else { return }
+        finished = true
+        if let error {
+            bracketCompletion(.failure(error))
+        } else {
+            bracketCompletion(.success(frames))
+        }
+    }
+}
