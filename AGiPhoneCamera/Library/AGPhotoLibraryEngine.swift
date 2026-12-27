@@ -211,7 +211,7 @@ public final class AGPhotoLibraryEngine: ObservableObject {
                 } catch {
                     // Keep `photoKitLocalIdentifier` in memory because the asset IS in Apple Photos.
                     // Clearing it would cause callers to falsely report Photos export failure.
-                    let msg = "Saved to Photos and igcam vault, but could not persist Photos link in the index: \(error.localizedDescription)"
+                    let msg = "Saved to Photos and OPcamera vault, but could not persist Photos link in the index: \(error.localizedDescription)"
                     lastSaveError = msg
                     AGLogger.library.error("\(msg) (\(fileName))")
                 }
@@ -496,10 +496,10 @@ public final class AGPhotoLibraryEngine: ObservableObject {
             PHPhotoLibrary.shared().performChanges({
                 let request = PHAssetCreationRequest.forAsset()
                 if let rawData, rawData != primaryData {
-                    request.addResource(with: .photo, data: primaryData, options: nil)
-                    let options = PHAssetResourceCreationOptions()
-                    options.shouldMoveFile = false
-                    request.addResource(with: .alternatePhoto, data: rawData, options: options)
+                    let rawOptions = PHAssetResourceCreationOptions()
+                    rawOptions.shouldMoveFile = false
+                    request.addResource(with: .photo, data: rawData, options: rawOptions)
+                    request.addResource(with: .alternatePhoto, data: primaryData, options: nil)
                 } else {
                     request.addResource(with: .photo, data: primaryData, options: nil)
                 }
