@@ -718,7 +718,7 @@ public final class AppState: ObservableObject {
                 if !bracketFrames.isEmpty {
                     primaryCaptured = bracketFrames[midIdx]
                 }
-                let ciFrames = bracketFrames.compactMap { $0.processedData.flatMap { CIImage(data: $0) } }
+                let ciFrames = bracketFrames.compactMap { $0.processedData.flatMap { CIImage(data: $0, options: [.applyOrientationProperty: true]) } }
                 if ciFrames.count >= 2,
                    let fused = hdrEngine.fuseFrames(ciFrames, options: AGHDRFusionOptions(level: config.hdrLevel)) {
                     hdrFusedCI = fused.image
@@ -841,9 +841,9 @@ public final class AppState: ObservableObject {
                     ? AGRAWDevelopmentSettings.forPure(intensity: config.processingIntensity, lensCorrection: config.lensCorrectionEnabled)
                     : AGRAWDevelopmentSettings.forNatural(intensity: config.processingIntensity, lensCorrection: config.lensCorrectionEnabled)
                 sourceCI = rawEngine.developRAW(data: raw, settings: rawSettings)
-                    ?? captured.processedData.flatMap { CIImage(data: $0) }
+                    ?? captured.processedData.flatMap { CIImage(data: $0, options: [.applyOrientationProperty: true]) }
             } else {
-                sourceCI = captured.processedData.flatMap { CIImage(data: $0) }
+                sourceCI = captured.processedData.flatMap { CIImage(data: $0, options: [.applyOrientationProperty: true]) }
             }
 
             guard let inputCI = sourceCI else {
@@ -992,7 +992,7 @@ public final class AppState: ObservableObject {
                     steps: steps,
                     supportedDimensions: self.camera.currentSupportedMaxPhotoDimensions()
                 )
-                let ciFrames = frames.compactMap { $0.processedData.flatMap { CIImage(data: $0) } }
+                let ciFrames = frames.compactMap { $0.processedData.flatMap { CIImage(data: $0, options: [.applyOrientationProperty: true]) } }
                 guard ciFrames.count >= 2 else {
                     self.showToast("Focus stacking needs at least 2 sharp frames.")
                     return
@@ -1218,7 +1218,7 @@ public final class AppState: ObservableObject {
                 result = try styles3Bridge.unlockStyles3FromImage(dev, renderer: renderer, detectPeople: true)
             } else if let data = try? Data(contentsOf: origURL) {
                 let elig = styles3Bridge.eligibility(of: data, allowSDR: true)
-                if elig == .unsupported, let ci = CIImage(data: data) {
+                if elig == .unsupported, let ci = CIImage(data: data, options: [.applyOrientationProperty: true]) {
                     result = try styles3Bridge.unlockStyles3FromImage(ci, renderer: renderer, detectPeople: true)
                 } else {
                     result = try styles3Bridge.unlockStyles3(heicData: data, detectPeople: true, allowSDR: true)
