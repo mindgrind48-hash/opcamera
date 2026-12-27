@@ -210,7 +210,8 @@ kernel void agBilateralSkinSmooth(
         result.b -= p.warmth * skinWeight * 0.025f;
     }
 
-    outTex.write(float4(clamp(result, 0.0f, 1.0f), center.a), gid);
+    // Keep extended-linear highlight headroom; clamping here would destroy HDR detail.
+    outTex.write(float4(result, center.a), gid);
 }
 
 // MARK: - 4. Procedural Film Grain & Halation
