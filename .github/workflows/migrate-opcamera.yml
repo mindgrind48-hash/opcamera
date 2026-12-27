@@ -285,11 +285,11 @@ jobs:
           if old_return not in app_state:
               raise SystemExit("Focus Stack detached-task return was not found.")
           app_state = app_state.replace(old_return, new_return, 1)
-          old_toast = r'                self.showToast("Focus stack saved (\\(encoded.count) frames)\\(vaultSuffix)")'
+          old_toast = r'                self.showToast("Focus stack saved (\(encoded.count) frames)\(vaultSuffix)")'
           new_toast = r"""                let memoryNote = encoded.downscaled
-                    ? " · memory-safe output \\\\(encoded.width)×\\\\(encoded.height)"
+                    ? " · memory-safe output \(encoded.width)×\(encoded.height)"
                     : ""
-                self.showToast("Focus stack saved (\\\\(encoded.count) frames)\\\\(memoryNote)\\\\(vaultSuffix)")"""
+                self.showToast("Focus stack saved (\(encoded.count) frames)\(memoryNote)\(vaultSuffix)")"""
           if old_toast not in app_state:
               raise SystemExit("Focus Stack save confirmation was not found.")
           app_state = app_state.replace(old_toast, new_toast, 1)
