@@ -703,7 +703,13 @@ public final class AppState: ObservableObject {
             if wantsPortrait && cap.format != .heif {
                 showToast("Portrait uses HEIF to preserve Apple's native depth data.")
             }
-            let wantsStyles3 = cap.autoUnlockStyles3
+            // Shalielie currently ports still-photo HEIC metadata only. Do not
+            // attach still-only style metadata to a Live Photo whose paired MOV
+            // has not been given the matching native style tracks.
+            let wantsStyles3 = cap.autoUnlockStyles3 && !cap.livePhotoEnabled
+            if cap.autoUnlockStyles3 && cap.livePhotoEnabled {
+                showToast("Styles 3 is skipped for Live Photos; use a still photo for Apple Photos editing.")
+            }
 
             // Stage 1: Capture source (single frame OR HDR exposure bracket — NO early return bypass!)
             var primaryCaptured: AGCapturedFrameData?
@@ -1218,6 +1224,13 @@ public final class AppState: ObservableObject {
     /// Runs `StylePortCore` (from nathanatgit/Shalielie) on a vault item so iOS 27 Photos
     /// unlocks native Photographic Styles 3 (Soft Skin, Glow, Film, Grain) controls.
     public func unlockStyles3ForVaultItem(_ item: AGVaultItem) async -> String {
+        // Shalielie's still-image HEIC port must not be applied to only the still
+        // component of a Live Photo. Photos can crash when its paired MOV lacks
+        // the matching style tracks/timed metadata.
+        guard !item.isLivePhoto else {
+            return "Styles 3 is currently supported for still photos only. Live Photos are left unchanged."
+        }
+
         let origURL = library.urlForOriginal(item)
         let rawURL = library.urlForRAW(item)
         do {
@@ -1227,6 +1240,9 @@ public final class AppState: ObservableObject {
                 result = try styles3Bridge.unlockStyles3FromImage(dev, renderer: renderer, detectPeople: true)
             } else if let data = try? Data(contentsOf: origURL) {
                 let elig = styles3Bridge.eligibility(of: data, allowSDR: true)
+                if elig == .alreadyHasStyles3 {
+                    return "This photo already has Styles 3 and Texture/Grain. No duplicate was saved."
+                }
                 if elig == .unsupported, let ci = CIImage(data: data, options: [.applyOrientationProperty: true]) {
                     result = try styles3Bridge.unlockStyles3FromImage(ci, renderer: renderer, detectPeople: true)
                 } else {
