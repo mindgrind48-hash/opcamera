@@ -53,8 +53,12 @@ jobs:
           echo "Selecting: $NEWEST_XCODE"
           sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
           echo "=== Selected Xcode ==="
-          xcodebuild -version
-          xcodebuild -version | grep -Eq '^Xcode 26\.' || { echo "ERROR: Xcode 26.x is required on this runner" >&2; exit 1; }
+          XCODE_VERSION="$(xcodebuild -version)"
+          printf '%s\n' "$XCODE_VERSION"
+          case "$XCODE_VERSION" in
+            "Xcode 26."*) ;;
+            *) echo "ERROR: Xcode 26.x is required on this runner" >&2; exit 1 ;;
+          esac
           echo "=== SDKs ==="
           xcodebuild -showsdks
           echo "=== Available iOS Simulators ==="
