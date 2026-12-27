@@ -93,6 +93,9 @@ public final class AGFilmEngine: @unchecked Sendable {
         let alpha = CGFloat(s * 0.24)
         if let mat = CIFilter(name: "CIColorMatrix") {
             mat.setValue(noise, forKey: kCIInputImageKey)
+            mat.setValue(CIVector(x: alpha, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            mat.setValue(CIVector(x: 0, y: alpha, z: 0, w: 0), forKey: "inputGVector")
+            mat.setValue(CIVector(x: 0, y: 0, z: alpha, w: 0), forKey: "inputBVector")
             mat.setValue(CIVector(x: 0, y: 0, z: 0, w: alpha), forKey: "inputAVector")
             if let out = mat.outputImage { noise = out }
         }
