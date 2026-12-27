@@ -316,6 +316,13 @@ public struct CameraView: View {
         .onChange(of: appState.showingSettings) { _, _ in appState.syncSubsystemPowerStates() }
         .onChange(of: appState.showingLUTStudio) { _, _ in appState.syncSubsystemPowerStates() }
         .onChange(of: appState.selectedMode) { _, _ in appState.syncSubsystemPowerStates() }
+        // Reconcile the depth-capable camera whenever a feature that needs native depth or
+        // semantic segmentation mattes changes. The camera engine itself debounces no-op states.
+        .onChange(of: settings.autoUnlockStyles3OnSave) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: settings.livePhotoEnabled) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: settings.renderConfig.beauty.isEnabled) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: settings.renderConfig.style.texturePreset.rawValue) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: settings.renderConfig.style.textureIntensity) { _, _ in appState.syncSubsystemPowerStates() }
         .onChange(of: camera.zoomFactor) { _, z in
             if !isPinchingZoom { baseZoomFactor = z }
         }
@@ -472,6 +479,7 @@ public struct CameraView: View {
                 Button {
                     settings.autoUnlockStyles3OnSave.toggle()
                     settings.save()
+                    appState.syncSubsystemPowerStates()
                     appState.showToast(settings.autoUnlockStyles3OnSave ? "Styles 3 Photos Unlock: ON" : "Styles 3 Photos Unlock: OFF")
                     AGHaptics.softTap()
                 } label: {
