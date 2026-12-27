@@ -784,8 +784,9 @@ public final class AppState: ObservableObject {
                 config.beauty.hasActiveEffect ||
                 !config.activeLUTs.isEmpty
 
-            // Round-3 Bug #2 fix: if the user changed Portrait aperture, virtual lighting, or depth-map
-            // preview, run the software Portrait pipeline instead of skipping it via the native HEIC fast path!
+            // Native Portrait remains unbaked: aperture/focus editing belongs to Apple Photos'
+            // AVFoundation depth data. This flag stays false until a real, separately tested
+            // software Portrait renderer exists; never infer that a saved recipe blurred pixels.
             let portraitCustomEffects = wantsPortrait && AGPortraitEngine.requiresSoftwareRender(for: config.portrait)
 
             // Round-6 fix: inspect ACTUAL EXIF-oriented captured still photo dimensions (NOT video preview size!)
@@ -850,8 +851,9 @@ public final class AppState: ObservableObject {
                 return
             }
 
-            // Stage 3: Unified software pipeline (handles HDR+, Night Sight, Action Pan, Portrait CIDepthBlurEffect,
-            // Beauty, Styles, LUTs, RAW/ProRAW, Aspect Crop, 24MP front upscale, AND preserves Depth + Styles 3!)
+            // Stage 3: Unified software pipeline for pixel-changing operations (HDR+, Night Sight,
+            // Action Pan, Beauty, Styles, LUTs, RAW/ProRAW, aspect crop and front upscale).
+            // Portrait depth is retained as auxiliary data; this pipeline does not bake simulated bokeh.
             let sourceCI: CIImage?
             if let fused = hdrFusedCI {
                 sourceCI = fused
@@ -921,9 +923,8 @@ public final class AppState: ObservableObject {
             }
 
             let outputFormat: AGCaptureFormat = (captured.formatUsed == .tiff || captured.formatUsed == .jpeg) ? captured.formatUsed : .heif
-            // Round-5 fix: embed depth ONLY when the software Portrait stage did NOT already blur pixels
-            // AND geometry was unchanged (no HDR fusion / crop / upscale misalignment!).
-            // Portrait remains Apple's native HEIF depth/matte capture; no software blur is baked here.
+            // No software Portrait blur stage runs in the current pipeline. Preserve the original
+            // depth and Portrait Effects Matte only when no geometry-changing stage misaligns them.
             let portraitStageDidRun = false
             let geometryChanged = (hdrFusedCI != nil) || cropNeedsSoftware || didUpscaleFront
             let embedDepthOnOutput = !portraitStageDidRun && !geometryChanged
