@@ -1,8 +1,15 @@
 name: Bootstrap OPcamera from pinned IGCam source
 
 on:
-  # Manual maintenance workflow only. The app build/IPA workflow runs independently.
+  # This bootstrap copies a pinned legacy tree over the destination checkout.
+  # Require explicit confirmation and permit it on main only.
   workflow_dispatch:
+    inputs:
+      confirm_bootstrap:
+        description: "Confirm replacing main with the pinned legacy bootstrap source"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -13,6 +20,7 @@ concurrency:
 
 jobs:
   migrate-build-test:
+    if: github.ref == 'refs/heads/main' && inputs.confirm_bootstrap == true
     name: Migrate, rebrand, build and test OPcamera
     runs-on: macos-26-intel
     timeout-minutes: 90
