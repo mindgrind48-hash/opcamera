@@ -354,6 +354,9 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
             return nil
         }
         var props = metadata
+        // Rendered CGImage pixels are already orientation-normalized by the CI pipeline.
+        // Do not carry the source EXIF rotation forward or Photos will rotate them again.
+        props[kCGImagePropertyOrientation as String] = 1
         if format == .jpeg || format == .heif {
             props[kCGImageDestinationLossyCompressionQuality as String] = AGMath.clamp(quality, min: 0.4, max: 1.0)
         }
