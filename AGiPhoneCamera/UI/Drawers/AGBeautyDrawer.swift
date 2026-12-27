@@ -10,7 +10,9 @@ public struct AGBeautyDrawer: View {
         VStack(spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(settings.renderConfig.beauty.retouchPreset == .appleSoftSkin ? "APPLE SOFT SKIN" : "AG LIVE BEAUTY")
+                    Text(settings.renderConfig.beauty.retouchPreset == .appleSoftSkin
+                         ? "APPLE SOFT SKIN"
+                         : (settings.renderConfig.beauty.retouchPreset == .gcam ? "GCAM-STYLE BEAUTY" : "AG LIVE BEAUTY"))
                         .font(AGTheme.readoutFont(size: 12, weight: .bold))
                         .foregroundStyle(AGTheme.amber)
                         .tracking(1.2)
@@ -18,7 +20,9 @@ public struct AGBeautyDrawer: View {
                          ? (settings.livePhotoEnabled
                             ? "Turn off Live Photo to use Apple's native Soft Skin"
                             : "Apple Photos · Native Soft Skin after capture")
-                         : "On-device · Eyes, brows, lips & hair protected")
+                         : (settings.renderConfig.beauty.retouchPreset == .gcam
+                            ? "Original OPcamera processing · Skin mask + pore detail"
+                            : "On-device · Eyes, brows, lips & hair protected"))
                         .font(.system(size: 10))
                         .foregroundStyle(AGTheme.muted)
                 }
@@ -45,12 +49,34 @@ public struct AGBeautyDrawer: View {
                 }
             }
 
+            // Independent switch for the original OPcamera GCam-inspired skin look.
+            Toggle(isOn: Binding(
+                get: {
+                    settings.renderConfig.beauty.retouchPreset == .gcam &&
+                    settings.renderConfig.beauty.isEnabled
+                },
+                set: { enabled in
+                    settings.applyFaceRetouchPreset(enabled ? .gcam : .off)
+                    appState.syncSubsystemPowerStates()
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("GCam-style Skin & Processing")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AGTheme.bone)
+                    Text("Original OPcamera effect · Live preview + saved stills")
+                        .font(.system(size: 10))
+                        .foregroundStyle(AGTheme.muted)
+                }
+            }
+            .tint(AGTheme.amber)
+
             // Retouch choices: custom processing or native Apple Photos Soft Skin.
             HStack(spacing: 8) {
                 Text("Retouch")
                     .font(AGTheme.readoutFont(size: 11, weight: .bold))
                     .foregroundStyle(AGTheme.muted)
-                ForEach(AGFaceRetouchPreset.allCases) { preset in
+                ForEach(AGFaceRetouchPreset.allCases.filter { $0 != .gcam }) { preset in
                     let active = settings.renderConfig.beauty.retouchPreset == preset && (preset != .off || !settings.renderConfig.beauty.isEnabled)
                     Button {
                         AGHaptics.detent()

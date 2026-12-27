@@ -71,6 +71,22 @@ final class AGBeautyTests: XCTestCase {
         XCTAssertLessThan(liveLeftVariance, liveRightVariance * 0.5, "Live preview must apply skin smoothing inside the mask")
     }
 
+    func testGCamStylePresetEnablesOriginalSkinProcessingWithTextureProtection() {
+        var settings = AGBeautySettings()
+        settings.apply(preset: .gcam)
+
+        XCTAssertEqual(settings.retouchPreset, .gcam)
+        XCTAssertTrue(settings.isEnabled)
+        XCTAssertTrue(settings.hasActiveEffect)
+        XCTAssertGreaterThan(settings.skinSmoothing, 0.6)
+        XCTAssertGreaterThan(settings.skinTexture, settings.skinSmoothing)
+        XCTAssertGreaterThan(settings.detailRestoration, 0.8)
+
+        settings.apply(preset: .off)
+        XCTAssertFalse(settings.isEnabled)
+        XCTAssertFalse(settings.hasActiveEffect)
+    }
+
     func testAppleSoftSkinPresetLeavesLocalBeautyPipelineDisabled() {
         var settings = AGBeautySettings()
         settings.isEnabled = true

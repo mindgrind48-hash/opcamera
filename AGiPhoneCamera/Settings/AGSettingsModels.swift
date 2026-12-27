@@ -166,6 +166,8 @@ public enum AGFaceRetouchPreset: String, CaseIterable, Identifiable, Codable, Se
     case natural = "Natural"
     case smooth = "Smooth"
     case appleSoftSkin = "Apple"
+    /// Clean-room OPcamera look inspired by computational portrait processing; no Google code or binaries.
+    case gcam = "GCam"
 
     public var id: String { rawValue }
 }
@@ -475,6 +477,19 @@ public struct AGBeautySettings: Codable, Equatable, Sendable {
             skinBrightness = 0.0
             warmth = 0.0
             glow = 0.0
+        case .gcam:
+            // Original OPcamera implementation: stronger bilateral smoothing with high pore/detail retention.
+            // This is an independent approximation, not Google's proprietary GCam processing.
+            isEnabled = true
+            skinSmoothing = 0.68
+            skinTexture = 0.84
+            skinToneBalance = 0.02
+            blemishSoftening = 0.38
+            rednessCorrection = 0.22
+            skinBrightness = 0.035
+            warmth = 0.015
+            glow = 0.08
+            detailRestoration = 0.92
         }
     }
 
