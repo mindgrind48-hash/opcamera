@@ -1,4 +1,4 @@
-name: igcam iOS Build
+name: OPcamera iOS Build
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: "Publish GitHub Release with igcam.ipa"
+        description: "Publish GitHub Release with OPcamera.ipa"
         required: false
         default: "false"
         type: string
@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   build-test-package:
-    name: Build, Test & Package igcam.ipa
+    name: Build, Test & Package OPcamera.ipa
     runs-on: macos-26-intel
     timeout-minutes: 45
 
@@ -79,11 +79,11 @@ jobs:
           xcrun -sdk iphoneos metal -c -target air64-apple-ios26.0 AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/AGShaders_dev.air 2>&1
           echo "OK: AGShaders.metal compiled cleanly for both Simulator and Device!"
 
-      - name: Generate igcam.xcodeproj
+      - name: Generate OPcamera.xcodeproj
         run: |
           set -euo pipefail
           xcodegen generate --spec project.yml
-          ls -la igcam.xcodeproj
+          ls -la OPcamera.xcodeproj
 
       - name: Run Automated Unit Tests (iOS Simulator)
         run: |
@@ -110,8 +110,8 @@ jobs:
           xcrun simctl bootstatus "$SIM_ID" -b
           rm -rf build/test.xcresult
           xcodebuild test \
-            -project igcam.xcodeproj \
-            -scheme igcam \
+            -project OPcamera.xcodeproj \
+            -scheme OPcamera \
             -destination "platform=iOS Simulator,id=$SIM_ID" \
             -configuration Debug \
             -resultBundlePath build/test.xcresult \
@@ -132,7 +132,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: igcam-test-logs
+          name: OPcamera-test-logs
           path: |
             test.log
             build.log
@@ -145,8 +145,8 @@ jobs:
           set -euo pipefail
           rm -rf build
           xcodebuild build \
-            -project igcam.xcodeproj \
-            -scheme igcam \
+            -project OPcamera.xcodeproj \
+            -scheme OPcamera \
             -configuration Release \
             -destination "generic/platform=iOS" \
             -derivedDataPath build/DerivedData \
@@ -168,14 +168,14 @@ jobs:
       - name: Validate App Bundle & Package Unsigned IPA
         run: |
           set -euo pipefail
-          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/igcam.app"
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/OPcamera.app"
           test -d "$APP_PATH" || { echo "ERROR: Missing $APP_PATH"; exit 1; }
 
           echo "=== App Bundle Contents ==="
           ls -la "$APP_PATH"
           echo "=== Binary Architecture ==="
-          file "$APP_PATH/igcam"
-          lipo -info "$APP_PATH/igcam" | tee /tmp/lipo.txt
+          file "$APP_PATH/OPcamera"
+          lipo -info "$APP_PATH/OPcamera" | tee /tmp/lipo.txt
           grep -q "arm64" /tmp/lipo.txt || { echo "ERROR: Missing arm64 slice"; exit 1; }
           echo "=== Info.plist ==="
           plutil -lint "$APP_PATH/Info.plist"
@@ -197,33 +197,33 @@ jobs:
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
           cd dist
-          zip -qry igcam.ipa Payload
-          unzip -t igcam.ipa | tail -n 5
-          shasum -a 256 igcam.ipa > igcam.ipa.sha256
-          shasum -a 256 -c igcam.ipa.sha256
-          cat igcam.ipa.sha256
+          zip -qry OPcamera.ipa Payload
+          unzip -t OPcamera.ipa | tail -n 5
+          shasum -a 256 OPcamera.ipa > OPcamera.ipa.sha256
+          shasum -a 256 -c OPcamera.ipa.sha256
+          cat OPcamera.ipa.sha256
 
           cd ..
-          zip -qry dist/igcam.xcodeproj.zip igcam.xcodeproj
+          zip -qry dist/OPcamera.xcodeproj.zip OPcamera.xcodeproj
 
           XCODE_VER=$(xcodebuild -version | tr '\n' ' ')
           SDK_VER=$(xcodebuild -showsdks | grep iphoneos | tail -n 1 | xargs)
           APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
-          SHA_SUM=$(awk '{print $1}' dist/igcam.ipa.sha256)
-          IPA_SIZE=$(wc -c < dist/igcam.ipa | xargs)
+          SHA_SUM=$(awk '{print $1}' dist/OPcamera.ipa.sha256)
+          IPA_SIZE=$(wc -c < dist/OPcamera.ipa | xargs)
           cat > dist/BUILD_INFO.txt <<EOF
-          Application: igcam
-          Bundle ID: com.mindgrind.igcam
+          Application: OPcamera
+          Bundle ID: com.mindgrind.opcamera
           Version: ${APP_VER}
           Build Number: ${GITHUB_RUN_NUMBER}
           Commit SHA: ${GITHUB_SHA}
           Branch/Ref: ${GITHUB_REF_NAME}
-          Runner: macos-26 (Apple Silicon arm64)
+          Runner: macos-26 (GitHub-hosted macOS 26)
           Xcode: ${XCODE_VER}
           iOS SDK: ${SDK_VER}
           Minimum Deployment Target: iOS 26.0
           Signing Status: UNSIGNED (requires signing via AltStore/SideStore/Sideloadly/Feather before install)
-          IPA Filename: igcam.ipa
+          IPA Filename: OPcamera.ipa
           IPA Size (bytes): ${IPA_SIZE}
           SHA-256: ${SHA_SUM}
           Third-Party Notice: Vendor/StylePortCore (nathanatgit/Shalielie) licensed under MITNC-1.0
@@ -234,12 +234,12 @@ jobs:
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: igcam-unsigned-ipa
+          name: OPcamera-unsigned-ipa
           path: |
-            dist/igcam.ipa
-            dist/igcam.ipa.sha256
+            dist/OPcamera.ipa
+            dist/OPcamera.ipa.sha256
             dist/BUILD_INFO.txt
-            dist/igcam.xcodeproj.zip
+            dist/OPcamera.xcodeproj.zip
           if-no-files-found: error
           retention-days: 90
 
@@ -249,17 +249,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/igcam.app"
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/OPcamera.app"
           APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
           TAG="${GITHUB_REF_NAME}"
           if ! [[ "$TAG" == v* ]]; then
             TAG="v${APP_VER}"
           fi
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
-            --title "igcam ${TAG} (Unsigned IPA)" \
-            --notes "Unsigned igcam build with GCam suite, iPhone 17 Pro Max square Center Stage front-camera fix, GPU Metal 16-bit HDR+/Dual Exposure/Skin Retouching, and StylePortCore Styles 3 bridge."
+            --title "OPcamera ${TAG} (Unsigned IPA)" \
+            --notes "Unsigned OPcamera build with GCam suite, iPhone 17 Pro Max square Center Stage front-camera fix, GPU Metal 16-bit HDR+/Dual Exposure/Skin Retouching, and StylePortCore Styles 3 bridge."
           gh release upload "$TAG" \
-            dist/igcam.ipa \
-            dist/igcam.ipa.sha256 \
+            dist/OPcamera.ipa \
+            dist/OPcamera.ipa.sha256 \
             dist/BUILD_INFO.txt \
             --clobber
