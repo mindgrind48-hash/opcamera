@@ -19,7 +19,7 @@ public final class AGSettingsStore: ObservableObject {
     @Published public var mirrorFrontCamera: Bool = true
     @Published public var previewFitMode: IGPreviewFitMode = .fit
     @Published public var centerStage: IGCenterStageSettings = IGCenterStageSettings()
-    @Published public var autoUnlockStyles3OnSave: Bool = false
+    @Published public var autoUnlockStyles3OnSave: Bool = true
     @Published public var useZeroShutterLag: Bool = true
     @Published public var astroMaxSeconds: Double = 24.0
     @Published public var topShotEnabled: Bool = false
@@ -293,7 +293,7 @@ public final class AGSettingsStore: ObservableObject {
         mirrorFrontCamera = true
         previewFitMode = .fit
         centerStage = IGCenterStageSettings()
-        autoUnlockStyles3OnSave = false
+        autoUnlockStyles3OnSave = true
         persistSettingsAcrossLaunches = false
         useZeroShutterLag = true
         topShotEnabled = false
