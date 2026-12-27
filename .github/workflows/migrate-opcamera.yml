@@ -84,6 +84,14 @@ jobs:
           ):
               raise SystemExit("Old app/test bundle identifier remains in project.yml")
           project_path.write_text(project, encoding="utf-8")
+          # The application target was renamed, so XCTest must import the new Swift module.
+          rebranded_test_paths = set()
+          for test_path in sorted((root / "Tests").rglob("*.swift")):
+              original_test = test_path.read_text(encoding="utf-8")
+              updated_test = original_test.replace("@testable import igcam", "@testable import OPcamera")
+              if updated_test != original_test:
+                  test_path.write_text(updated_test, encoding="utf-8")
+                  rebranded_test_paths.add(test_path.relative_to(root).as_posix())
 
           # Rebrand the copied CI workflow while preserving its build/test/package logic.
           workflow_path = root / ".github/workflows/ios-build.yml"
@@ -219,6 +227,7 @@ jobs:
               "project.yml",
               ".github/workflows/ios-build.yml",
           }
+          modified.update(rebranded_test_paths)
           mismatches = []
           for p in paths:
               if p in modified:
@@ -245,11 +254,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          git fetch origin "${GITHUB_REF_NAME}"
+          git merge --ff-only "origin/${GITHUB_REF_NAME}"
           git diff --check
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add --all
-          git commit -m "Port latest IGCam source and rebrand as OPcamera"
+          if ! git diff --cached --quiet; then
+            git commit -m "Port latest IGCam source and rebrand as OPcamera"
+          fi
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
       - name: Install XcodeGen
