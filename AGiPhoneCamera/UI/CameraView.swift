@@ -522,7 +522,7 @@ public struct CameraView: View {
             // Mode Rail — locked while recording / stacking / Panorama active
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 18) {
-                    ForEach(AGCameraMode.allCases) { mode in
+                    ForEach(AGCameraMode.primaryModes) { mode in
                         let active = appState.selectedMode == mode
                         Button {
                             appState.switchMode(mode)
