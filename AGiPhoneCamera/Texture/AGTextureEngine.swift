@@ -123,10 +123,15 @@ public final class AGTextureEngine: @unchecked Sendable {
         blur.setValue(radius, forKey: kCIInputRadiusKey)
         guard let glowLayer = blur.outputImage?.cropped(to: extent) else { return input }
 
-        // Screen blend scaled gently so highlights bloom without clipping/washing out image
+        // Core Image uses premultiplied alpha. Scale RGB and alpha together before blending,
+        // otherwise the screen blend can receive full-strength glow RGB at a reduced alpha.
         guard let atten = CIFilter(name: "CIColorMatrix") else { return input }
         atten.setValue(glowLayer, forKey: kCIInputImageKey)
-        atten.setValue(CIVector(x: 0, y: 0, z: 0, w: CGFloat(amp * 0.42)), forKey: "inputAVector")
+        let glowOpacity = CGFloat(amp * 0.42)
+        atten.setValue(CIVector(x: glowOpacity, y: 0, z: 0, w: 0), forKey: "inputRVector")
+        atten.setValue(CIVector(x: 0, y: glowOpacity, z: 0, w: 0), forKey: "inputGVector")
+        atten.setValue(CIVector(x: 0, y: 0, z: glowOpacity, w: 0), forKey: "inputBVector")
+        atten.setValue(CIVector(x: 0, y: 0, z: 0, w: glowOpacity), forKey: "inputAVector")
         guard let scaledGlow = atten.outputImage,
               let screen = CIFilter(name: "CIScreenBlendMode") else { return input }
         screen.setValue(scaledGlow, forKey: kCIInputImageKey)
