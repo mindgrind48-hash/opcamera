@@ -286,24 +286,22 @@ jobs:
       - name: Detect a hosted-runner acquisition cancellation
         id: classify
         env:
-          GH_TOKEN: \${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
           # This is intentionally a one-time retry. The rerun of the build job
           # does not rerun this watchdog job.
-          if [[ "\${GITHUB_RUN_ATTEMPT}" != "1" ]]; then
+          if [[ "${GITHUB_RUN_ATTEMPT}" != "1" ]]; then
             echo "This workflow attempt is already a retry; no further retry will be started."
             echo "should_retry=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          gh api "repos/\${GITHUB_REPOSITORY}/actions/runs/\${GITHUB_RUN_ID}/attempts/\${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" > /tmp/opcamera-jobs.json
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" > /tmp/opcamera-jobs.json
 
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
-          import os
-
           with open("/tmp/opcamera-jobs.json", encoding="utf-8") as f:
               payload = json.load(f)
 
@@ -342,9 +340,9 @@ jobs:
       - name: Retry the cancelled IPA build job once
         if: steps.classify.outputs.should_retry == 'true'
         env:
-          GH_TOKEN: \${{ github.token }}
-          JOB_ID: \${{ steps.classify.outputs.job_id }}
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ steps.classify.outputs.job_id }}
         run: |
           set -euo pipefail
           echo "Retrying only cancelled pre-run job $JOB_ID"
-          gh api --method POST "repos/\${GITHUB_REPOSITORY}/actions/jobs/\${JOB_ID}/rerun"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB_ID}/rerun"
