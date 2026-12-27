@@ -165,6 +165,7 @@ public enum AGFaceRetouchPreset: String, CaseIterable, Identifiable, Codable, Se
     case off = "Off"
     case natural = "Natural"
     case smooth = "Smooth"
+    case appleSoftSkin = "Apple"
 
     public var id: String { rawValue }
 }
@@ -453,7 +454,7 @@ public struct AGBeautySettings: Codable, Equatable, Sendable {
             glow = 0.14
             detailRestoration = 0.72
         case .smooth:
-            // GCam "Smooth" feel: stronger soft-skin look matching iPhone 18 Pro Soft Skin texture
+            // OPcamera's optional custom software preset.
             isEnabled = true
             skinSmoothing = 0.76
             skinTexture = 0.52
@@ -463,6 +464,17 @@ public struct AGBeautySettings: Codable, Equatable, Sendable {
             warmth = 0.10
             glow = 0.26
             detailRestoration = 0.52
+        case .appleSoftSkin:
+            // Apple's native Photographic Styles 3 effect is rendered by Photos after capture.
+            // Do not run OPcamera's Core Image / Metal beauty path for this preset.
+            isEnabled = false
+            skinSmoothing = 0.0
+            skinToneBalance = 0.0
+            blemishSoftening = 0.0
+            rednessCorrection = 0.0
+            skinBrightness = 0.0
+            warmth = 0.0
+            glow = 0.0
         }
     }
 

@@ -10,11 +10,15 @@ public struct AGBeautyDrawer: View {
         VStack(spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("AG LIVE BEAUTY")
+                    Text(settings.renderConfig.beauty.retouchPreset == .appleSoftSkin ? "APPLE SOFT SKIN" : "AG LIVE BEAUTY")
                         .font(AGTheme.readoutFont(size: 12, weight: .bold))
                         .foregroundStyle(AGTheme.amber)
                         .tracking(1.2)
-                    Text("On-device · Eyes, brows, lips & hair protected")
+                    Text(settings.renderConfig.beauty.retouchPreset == .appleSoftSkin
+                         ? (settings.livePhotoEnabled
+                            ? "Turn off Live Photo to use Apple's native Soft Skin"
+                            : "Apple Photos · Native Soft Skin after capture")
+                         : "On-device · Eyes, brows, lips & hair protected")
                         .font(.system(size: 10))
                         .foregroundStyle(AGTheme.muted)
                 }
@@ -30,6 +34,7 @@ public struct AGBeautyDrawer: View {
                             .onChanged { _ in appState.isBeforeAfterComparing = true }
                             .onEnded { _ in appState.isBeforeAfterComparing = false }
                     )
+                    .disabled(settings.renderConfig.beauty.retouchPreset == .appleSoftSkin)
 
                 Button {
                     appState.activeDrawer = nil
@@ -58,6 +63,7 @@ public struct AGBeautyDrawer: View {
                             .padding(.vertical, 6)
                             .background(active ? AGTheme.amber : AGTheme.surfaceElevated, in: Capsule())
                     }
+                    .disabled(preset == .appleSoftSkin && settings.livePhotoEnabled)
                 }
             }
 
@@ -68,6 +74,7 @@ public struct AGBeautyDrawer: View {
                         .foregroundStyle(AGTheme.bone)
                 }
                 .tint(AGTheme.amber)
+                .disabled(settings.renderConfig.beauty.retouchPreset == .appleSoftSkin)
 
                 Button("Reset") {
                     settings.resetBeauty()
@@ -93,7 +100,7 @@ public struct AGBeautyDrawer: View {
                     AGLabeledSlider(title: "Natural Glow", value: $settings.renderConfig.beauty.glow, range: 0...1)
                 }
                 .opacity(settings.renderConfig.beauty.isEnabled ? 1.0 : 0.45)
-                .disabled(!settings.renderConfig.beauty.isEnabled)
+                .disabled(!settings.renderConfig.beauty.isEnabled || settings.renderConfig.beauty.retouchPreset == .appleSoftSkin)
             }
         }
         .padding(.horizontal, 16)

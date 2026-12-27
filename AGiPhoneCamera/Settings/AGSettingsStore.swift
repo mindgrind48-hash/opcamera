@@ -412,6 +412,12 @@ public final class AGSettingsStore: ObservableObject {
             renderConfig.style.textureIntensity = max(renderConfig.style.textureIntensity, 0.6)
         } else if preset == .natural {
             renderConfig.style.texturePreset = .naturalTexture
+        } else if preset == .appleSoftSkin {
+            // Avoid the custom Soft Skin renderer. Graft Apple's native Styles 3 skin/person
+            // metadata so Apple Photos can render its own Soft Skin texture after capture.
+            renderConfig.style.texturePreset = .standard
+            renderConfig.style.textureIntensity = 0.0
+            autoUnlockStyles3OnSave = true
         }
         save()
     }

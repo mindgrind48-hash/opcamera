@@ -701,11 +701,18 @@ public final class AppState: ObservableObject {
             let config = cap.renderConfig
             let supportedDims = camera.currentSupportedMaxPhotoDimensions()
             let wantsPortrait = (cap.mode == .portrait || config.portrait.isEnabled)
-            // Apple Portrait depth + Portrait Effects Matte require a processed HEIF capture.
-            // Do not let a user-selected JPEG/RAW setting silently disable the native matte.
-            let captureFormat: AGCaptureFormat = wantsPortrait ? .heif : cap.format
+            let wantsAppleSoftSkin = config.beauty.retouchPreset == .appleSoftSkin
+            // Apple Portrait depth and Apple Soft Skin / Styles 3 metadata require a processed HEIF.
+            // Do not let a JPEG preference silently discard Apple's native editing controls.
+            let captureFormat: AGCaptureFormat = (wantsPortrait || wantsAppleSoftSkin) ? .heif : cap.format
             if wantsPortrait && cap.format != .heif {
                 showToast("Portrait uses HEIF to preserve Apple's native depth data.")
+            } else if wantsAppleSoftSkin && cap.format != .heif {
+                showToast("Apple Soft Skin uses HEIF so Photos can retain its native editing data.")
+            }
+            if wantsAppleSoftSkin && cap.livePhotoEnabled {
+                showToast("Apple Soft Skin is available on still photos; turn off Live Photo.")
+                return
             }
             // Shalielie currently ports still-photo HEIC metadata only. Do not
             // attach still-only style metadata to a Live Photo whose paired MOV
@@ -753,7 +760,7 @@ public final class AppState: ObservableObject {
                     livePhoto: cap.livePhotoEnabled,
                     zeroShutterLag: cap.zeroShutterLag,
                     enableDepth: wantsPortrait,
-                    embedSemanticMattes: wantsStyles3 || config.beauty.hasActiveEffect || config.style.texturePreset == .softSkin,
+                    embedSemanticMattes: wantsStyles3 || wantsAppleSoftSkin || config.beauty.hasActiveEffect || config.style.texturePreset == .softSkin,
                     supportedDimensions: supportedDims
                 )
             }
@@ -824,9 +831,13 @@ public final class AppState: ObservableObject {
                             allowSDR: true
                         )
                         saveData = patched.data
-                        grpLabel = wantsPortrait ? "Portrait + Styles 3" : "Styles 3 (\(patched.modeLabel))"
-                        s3Note = " · Styles 3"
-                        lastStyles3Status = "OK (\(patched.modeLabel)): \(patched.textureSummary)"
+                        grpLabel = wantsAppleSoftSkin
+                            ? "Apple Soft Skin (Photos)"
+                            : (wantsPortrait ? "Portrait + Styles 3" : "Styles 3 (\(patched.modeLabel))")
+                        s3Note = wantsAppleSoftSkin ? " · Apple Soft Skin" : " · Styles 3"
+                        lastStyles3Status = wantsAppleSoftSkin
+                            ? "Apple Soft Skin metadata ready. Open Photos → Edit → Styles → Customize → Texture → Soft Skin."
+                            : "OK (\(patched.modeLabel)): \(patched.textureSummary)"
                     } catch {
                         s3Note = " · S3 failed"
                         lastStyles3Status = "Styles 3 error: \(error.localizedDescription)"
@@ -844,9 +855,12 @@ public final class AppState: ObservableObject {
                     recipe: config,
                     groupLabel: grpLabel
                 )
-                let label = wantsPortrait ? "Saved Portrait HEIF (Depth intact)" : "Saved Native HEIF"
+                let label = wantsAppleSoftSkin
+                    ? "Saved Apple Soft Skin HEIF"
+                    : (wantsPortrait ? "Saved Portrait HEIF (Depth intact)" : "Saved Native HEIF")
                 let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
-                showToast("\(label)\(s3Note)\(vaultSuffix)")
+                let editHint = wantsAppleSoftSkin ? " · Photos → Edit → Styles → Texture → Soft Skin" : ""
+                showToast("\(label)\(s3Note)\(editHint)\(vaultSuffix)")
                 AGHaptics.success()
                 return
             }
@@ -952,9 +966,11 @@ public final class AppState: ObservableObject {
                         patched = try styles3Bridge.unlockStyles3FromImage(finalCI, renderer: renderer, metadata: captured.metadata)
                     }
                     finalData = patched.data
-                    groupLbl = "Styles 3 (\(patched.modeLabel))"
-                    s3Toast = " · S3"
-                    lastStyles3Status = "OK (\(patched.modeLabel)): \(patched.textureSummary)"
+                    groupLbl = wantsAppleSoftSkin ? "Apple Soft Skin (Photos)" : "Styles 3 (\(patched.modeLabel))"
+                    s3Toast = wantsAppleSoftSkin ? " · Apple Soft Skin" : " · S3"
+                    lastStyles3Status = wantsAppleSoftSkin
+                        ? "Apple Soft Skin metadata ready. Open Photos → Edit → Styles → Customize → Texture → Soft Skin."
+                        : "OK (\(patched.modeLabel)): \(patched.textureSummary)"
                 } catch {
                     s3Toast = " · S3 err"
                     lastStyles3Status = "Styles 3 error: \(error.localizedDescription)"
@@ -975,7 +991,8 @@ public final class AppState: ObservableObject {
             )
             let badge = captured.rawDNGData != nil ? "DNG + \(outputFormat.rawValue)" : outputFormat.rawValue
             let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
-            showToast("Saved \(badge)\(hdrCountLabel)\(s3Toast)\(vaultSuffix)")
+            let editHint = wantsAppleSoftSkin ? " · Photos → Edit → Styles → Texture → Soft Skin" : ""
+            showToast("Saved \(badge)\(hdrCountLabel)\(s3Toast)\(editHint)\(vaultSuffix)")
             AGHaptics.success()
         } catch {
             AGHaptics.error()
