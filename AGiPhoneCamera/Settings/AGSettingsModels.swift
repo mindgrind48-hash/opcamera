@@ -703,7 +703,7 @@ public struct AGFilmRecipe: Identifiable, Codable, Equatable, Sendable {
 public struct AGOverlaySettings: Codable, Equatable, Sendable {
     public var gridMode: AGGridMode = .off
     public var showHistogram: Bool = false
-    public var showDualExposureSliders: Bool = false
+    public var showDualExposureSliders: Bool = true
     public var showLevel: Bool = false
     public var showZebra: Bool = false
     public var zebraThreshold: Double = 0.92
