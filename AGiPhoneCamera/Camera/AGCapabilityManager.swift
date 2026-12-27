@@ -183,11 +183,11 @@ public final class AGCapabilityManager: @unchecked Sendable {
 
         // Front camera (Center Stage 18MP on iPhone 17 Pro Max / TrueDepth / Wide fallback)
         let frontDiscovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .builtInTrueDepthCamera],
+            deviceTypes: [.builtInTrueDepthCamera, .builtInWideAngleCamera],
             mediaType: .video,
             position: .front
         )
-        if let front = frontDiscovery.devices.first {
+        if let front = frontDiscovery.devices.first(where: { $0.deviceType == .builtInTrueDepthCamera && Self.deviceSupportsDepth($0) }) ?? frontDiscovery.devices.first {
             let maxDim = Self.maxPhotoDimensions(for: front)
             let mp = Int((Double(maxDim.width) * Double(maxDim.height) / 1_000_000.0).rounded())
             let rawCheck: (bayer: Bool, proRAW: Bool)
@@ -274,6 +274,14 @@ public final class AGCapabilityManager: @unchecked Sendable {
             }
         }
         return best
+    }
+
+    /// Returns the largest photo dimensions supported by the current active format.
+    /// AVCapturePhotoOutput requires maxPhotoDimensions to come from this exact format.
+    public static func activeFormatMaxPhotoDimensions(for device: AVCaptureDevice) -> CMVideoDimensions {
+        device.activeFormat.supportedMaxPhotoDimensions.max {
+            Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
+        } ?? CMVideoDimensions(width: 0, height: 0)
     }
 
     /// Selects the closest supported `CMVideoDimensions` matching a user's `12MP / 24MP / 48MP` preference.
