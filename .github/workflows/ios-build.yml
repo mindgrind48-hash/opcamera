@@ -2,7 +2,7 @@ name: OPcamera iOS Build
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feature/portrait-skin-gcam-core ]
     tags: [ "v*" ]
   pull_request:
     branches: [ main ]
