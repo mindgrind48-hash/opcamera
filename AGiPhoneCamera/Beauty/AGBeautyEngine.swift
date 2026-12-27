@@ -106,7 +106,14 @@ public final class AGBeautyEngine: @unchecked Sendable {
 
         guard let alphaMat = CIFilter(name: "CIColorMatrix") else { return input }
         alphaMat.setValue(lowFreq, forKey: kCIInputImageKey)
-        alphaMat.setValue(CIVector(x: 0, y: 0, z: 0, w: CGFloat(mixFactor)), forKey: "inputAVector")
+        // Core Image uses premultiplied-alpha pixels. Scale RGB and alpha by the
+        // same mix factor; changing alpha alone produces invalid premultiplied
+        // colour and breaks the intended low-frequency/high-frequency blend.
+        let weight = CGFloat(mixFactor)
+        alphaMat.setValue(CIVector(x: weight, y: 0, z: 0, w: 0), forKey: "inputRVector")
+        alphaMat.setValue(CIVector(x: 0, y: weight, z: 0, w: 0), forKey: "inputGVector")
+        alphaMat.setValue(CIVector(x: 0, y: 0, z: weight, w: 0), forKey: "inputBVector")
+        alphaMat.setValue(CIVector(x: 0, y: 0, z: 0, w: weight), forKey: "inputAVector")
         guard let weightedLow = alphaMat.outputImage,
               let comp = CIFilter(name: "CISourceOverCompositing") else { return input }
         comp.setValue(weightedLow, forKey: kCIInputImageKey)
