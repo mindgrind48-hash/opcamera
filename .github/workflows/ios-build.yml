@@ -20,6 +20,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   build-test-package:
@@ -274,3 +275,76 @@ jobs:
             dist/OPcamera.ipa.sha256 \
             dist/BUILD_INFO.txt \
             --clobber
+
+  retry-unacquired-macos-once:
+    name: Retry once if GitHub does not provision the Intel runner
+    if: always()
+    needs: build-test-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Detect a hosted-runner acquisition cancellation
+        id: classify
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # This is intentionally a one-time retry. The rerun of the build job
+          # does not rerun this watchdog job.
+          if [[ "\${GITHUB_RUN_ATTEMPT}" != "1" ]]; then
+            echo "This workflow attempt is already a retry; no further retry will be started."
+            echo "should_retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          gh api "repos/\${GITHUB_REPOSITORY}/actions/runs/\${GITHUB_RUN_ID}/attempts/\${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" > /tmp/opcamera-jobs.json
+
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          with open("/tmp/opcamera-jobs.json", encoding="utf-8") as f:
+              payload = json.load(f)
+
+          job = next(
+              (item for item in payload.get("jobs", [])
+               if item.get("name") == "Build, Test & Package OPcamera.ipa"),
+              None,
+          )
+
+          if job is None:
+              print("should_retry=false")
+              print("No IPA build job was found in this workflow attempt.")
+          else:
+              steps = job.get("steps") or []
+              runner_id = job.get("runner_id") or 0
+              is_runner_acquisition_failure = (
+                  job.get("status") == "completed"
+                  and job.get("conclusion") == "cancelled"
+                  and runner_id == 0
+                  and len(steps) == 0
+              )
+              print(f"job_id={job['id']}")
+              print(f"should_retry={'true' if is_runner_acquisition_failure else 'false'}")
+              if is_runner_acquisition_failure:
+                  print("GitHub cancelled the job before assigning any runner; retrying this job once.")
+              else:
+                  print(
+                      "No runner-allocation retry: "
+                      f"status={job.get('status')}, "
+                      f"conclusion={job.get('conclusion')}, "
+                      f"runner_id={runner_id}, "
+                      f"executed_steps={len(steps)}."
+                  )
+          PY
+
+      - name: Retry the cancelled IPA build job once
+        if: steps.classify.outputs.should_retry == 'true'
+        env:
+          GH_TOKEN: \${{ github.token }}
+          JOB_ID: \${{ steps.classify.outputs.job_id }}
+        run: |
+          set -euo pipefail
+          echo "Retrying only cancelled pre-run job $JOB_ID"
+          gh api --method POST "repos/\${GITHUB_REPOSITORY}/actions/jobs/\${JOB_ID}/rerun"
