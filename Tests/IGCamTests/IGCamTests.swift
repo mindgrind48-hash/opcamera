@@ -4,7 +4,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import ImageIO
-@testable import igcam
+@testable import OPcamera
 
 final class IGCamTests: XCTestCase {
     func testDevicePointMappingForSquareFrontSensorAndRearSensor() {
