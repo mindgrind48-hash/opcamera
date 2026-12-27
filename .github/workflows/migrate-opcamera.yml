@@ -47,6 +47,7 @@ jobs:
           python3 <<'PY'
           from pathlib import Path
           import subprocess
+          import re
 
           source = Path("/tmp/igcam-source")
           root = Path(".")
@@ -92,6 +93,242 @@ jobs:
               if updated_test != original_test:
                   test_path.write_text(updated_test, encoding="utf-8")
                   rebranded_test_paths.add(test_path.relative_to(root).as_posix())
+
+
+          # Bound Focus Stack's retained source RGBA buffers. A 12-frame 12MP stack
+          # previously retained about 558 MiB of pixel arrays before fusion/output copies.
+          focus_path = root / "AGiPhoneCamera/Panorama/AGPanoramaEngine.swift"
+          focus = focus_path.read_text(encoding="utf-8")
+
+          old_result = """public struct AGFocusStackResult: Sendable {
+              public let image: CIImage
+              public let sourceFrameCount: Int
+          }
+          """
+          new_result = """public struct AGFocusStackMemoryPlan: Equatable, Sendable {
+              public let width: Int
+              public let height: Int
+              public let sourceByteBudget: Int
+              public let projectedSourceByteCount: Int
+              public let didDownscale: Bool
+          }
+
+          public struct AGFocusStackResult: Sendable {
+              public let image: CIImage
+              public let sourceFrameCount: Int
+              public let outputWidth: Int
+              public let outputHeight: Int
+              public let wasDownscaledForMemoryBudget: Bool
+          }
+          """
+          if old_result not in focus:
+              raise SystemExit("Expected Focus Stack result declaration not found.")
+          focus = focus.replace(old_result, new_result, 1)
+
+          old_constant = "    private static let maxFrameEdge: CGFloat = 2400.0\n"
+          if old_constant not in focus:
+              raise SystemExit("Expected Panorama memory constant not found.")
+          focus = focus.replace(
+              old_constant,
+              old_constant + "    private static let maxFocusStackSourceBytes = 128 * 1024 * 1024\n",
+              1
+          )
+
+          new_focus_methods = """    /// Creates a checked memory plan for the aggregate retained source RGBA buffers.
+          /// The 128 MiB budget excludes the fused output and Core Image/GPU transients, so it
+          /// leaves room for those allocations instead of budgeting each frame independently.
+          public static func focusStackMemoryPlan(
+              width: Int,
+              height: Int,
+              frameCount: Int
+          ) -> AGFocusStackMemoryPlan? {
+              guard width > 0, height > 0, frameCount >= 2 else { return nil }
+              let budget = maxFocusStackSourceBytes
+              let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+              guard !pixelOverflow else { return nil }
+              let (sourceBytesPerFrame, sourceOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+              guard !sourceOverflow else { return nil }
+              let allowedBytesPerFrame = budget / frameCount
+              guard allowedBytesPerFrame >= 4 else { return nil }
+
+              if sourceBytesPerFrame <= allowedBytesPerFrame {
+                  return AGFocusStackMemoryPlan(
+                      width: width,
+                      height: height,
+                      sourceByteBudget: budget,
+                      projectedSourceByteCount: sourceBytesPerFrame * frameCount,
+                      didDownscale: false
+                  )
+              }
+
+              let allowedPixelsPerFrame = allowedBytesPerFrame / 4
+              guard allowedPixelsPerFrame > 0 else { return nil }
+              var scale = sqrt(Double(allowedPixelsPerFrame) / Double(pixelCount))
+              for _ in 0..<16 {
+                  let targetWidth = max(1, min(width, Int(floor(Double(width) * scale))))
+                  let targetHeight = max(1, min(height, Int(floor(Double(height) * scale))))
+                  let (targetPixels, targetPixelOverflow) = targetWidth.multipliedReportingOverflow(by: targetHeight)
+                  if !targetPixelOverflow {
+                      let (targetBytes, targetByteOverflow) = targetPixels.multipliedReportingOverflow(by: 4)
+                      if !targetByteOverflow && targetBytes <= allowedBytesPerFrame {
+                          return AGFocusStackMemoryPlan(
+                              width: targetWidth,
+                              height: targetHeight,
+                              sourceByteBudget: budget,
+                              projectedSourceByteCount: targetBytes * frameCount,
+                              didDownscale: true
+                          )
+                      }
+                  }
+                  scale *= 0.995
+              }
+              return nil
+          }
+
+          public func focusStack(_ frames: [CIImage]) -> AGFocusStackResult? {
+              guard frames.count >= 2 else {
+                  AGLogger.studio.warning("Focus stacking requires at least 2 bracketed frames.")
+                  return nil
+              }
+              let sourceBounds = frames[0].extent.integral
+              let sourceWidth = Int(sourceBounds.width)
+              let sourceHeight = Int(sourceBounds.height)
+              guard sourceWidth > 0, sourceHeight > 0,
+                    let plan = Self.focusStackMemoryPlan(
+                      width: sourceWidth,
+                      height: sourceHeight,
+                      frameCount: frames.count
+                    ) else {
+                  AGLogger.studio.warning("Focus stacking cancelled: invalid dimensions or memory budget.")
+                  return nil
+              }
+
+              let renderBounds = CGRect(x: 0, y: 0, width: plan.width, height: plan.height)
+              let scaleX = CGFloat(plan.width) / CGFloat(sourceWidth)
+              let scaleY = CGFloat(plan.height) / CGFloat(sourceHeight)
+              let expectedByteCount = plan.width * plan.height * 4
+              var buffers: [[UInt8]] = []
+              buffers.reserveCapacity(frames.count)
+
+              for frame in frames {
+                  let frameBounds = frame.extent.integral
+                  guard Int(frameBounds.width) == sourceWidth,
+                        Int(frameBounds.height) == sourceHeight else {
+                      AGLogger.studio.warning("Skipping focus frame with mismatched dimensions.")
+                      continue
+                  }
+                  let normalized = frame.transformed(
+                      by: CGAffineTransform(translationX: -frameBounds.minX, y: -frameBounds.minY)
+                  )
+                  let scaled = normalized
+                      .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                      .cropped(to: renderBounds)
+                  guard let buffer = renderer.renderToRGBA8(scaled, extent: renderBounds),
+                        buffer.width == plan.width,
+                        buffer.height == plan.height,
+                        buffer.bytes.count == expectedByteCount else {
+                      continue
+                  }
+                  buffers.append(buffer.bytes)
+              }
+
+              guard buffers.count >= 2 else { return nil }
+              let fused = Self.focusStackRGBA8(buffers, width: plan.width, height: plan.height)
+              let (pixelCount, pixelOverflow) = plan.width.multipliedReportingOverflow(by: plan.height)
+              guard !pixelOverflow else { return nil }
+              let (requiredBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+              guard !byteOverflow, fused.count == requiredBytes,
+                    let provider = CGDataProvider(data: Data(fused) as CFData),
+                    let cgImage = CGImage(
+                      width: plan.width,
+                      height: plan.height,
+                      bitsPerComponent: 8,
+                      bitsPerPixel: 32,
+                      bytesPerRow: plan.width * 4,
+                      space: renderer.colourSpace,
+                      bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                      provider: provider,
+                      decode: nil,
+                      shouldInterpolate: true,
+                      intent: .defaultIntent
+                    ) else {
+                  return nil
+              }
+              return AGFocusStackResult(
+                  image: CIImage(cgImage: cgImage),
+                  sourceFrameCount: buffers.count,
+                  outputWidth: plan.width,
+                  outputHeight: plan.height,
+                  wasDownscaledForMemoryBudget: plan.didDownscale
+              )
+          }
+
+          public static func focusStackRGBA8"""
+          pattern = r"    public func focusStack\(_ frames: \[CIImage\]\) -> AGFocusStackResult\? \{.*?\n    \}\n\n    public static func focusStackRGBA8"
+          focus, replaced = re.subn(pattern, new_focus_methods, focus, count=1, flags=re.DOTALL)
+          if replaced != 1:
+              raise SystemExit(f"Expected one Focus Stack method; replaced {replaced}.")
+          focus_path.write_text(focus, encoding="utf-8")
+
+          # Propagate the actual safe output dimensions to the user-facing save confirmation.
+          app_path = root / "AGiPhoneCamera/App/AppState.swift"
+          app_state = app_path.read_text(encoding="utf-8")
+          old_tuple = "() -> (data: Data, count: Int)? in"
+          new_tuple = "() -> (data: Data, count: Int, downscaled: Bool, width: Int, height: Int)? in"
+          if old_tuple not in app_state:
+              raise SystemExit("Focus Stack detached-task result type was not found.")
+          app_state = app_state.replace(old_tuple, new_tuple, 1)
+          old_return = "                    return (data, stacked.sourceFrameCount)"
+          new_return = """                    return (
+                        data,
+                        stacked.sourceFrameCount,
+                        stacked.wasDownscaledForMemoryBudget,
+                        stacked.outputWidth,
+                        stacked.outputHeight
+                    )"""
+          if old_return not in app_state:
+              raise SystemExit("Focus Stack detached-task return was not found.")
+          app_state = app_state.replace(old_return, new_return, 1)
+          old_toast = '                self.showToast("Focus stack saved (\\\\(encoded.count) frames)\\\\(vaultSuffix)")'
+          new_toast = """                let memoryNote = encoded.downscaled
+                    ? " · memory-safe output \\\\(encoded.width)×\\\\(encoded.height)"
+                    : ""
+                self.showToast("Focus stack saved (\\\\(encoded.count) frames)\\\\(memoryNote)\\\\(vaultSuffix)")"""
+          if old_toast not in app_state:
+              raise SystemExit("Focus Stack save confirmation was not found.")
+          app_state = app_state.replace(old_toast, new_toast, 1)
+          app_path.write_text(app_state, encoding="utf-8")
+
+          # Add a deterministic regression test for the maximum 12-frame 12MP use case.
+          test_path = root / "Tests/IGCamTests/IGCamTests.swift"
+          test_text = test_path.read_text(encoding="utf-8")
+          test_marker = "    func testVideoWriterRotationConfigUsesMetadataTransformFor90And270() {"
+          test_body = """    func testFocusStackMemoryPlanCapsRetainedFullResolutionBuffers() throws {
+                  let twoFrames = try XCTUnwrap(
+                      AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 2)
+                  )
+                  XCTAssertFalse(twoFrames.didDownscale)
+                  XCTAssertEqual(twoFrames.width, 4032)
+                  XCTAssertEqual(twoFrames.height, 3024)
+                  XCTAssertLessThanOrEqual(twoFrames.projectedSourceByteCount, twoFrames.sourceByteBudget)
+
+                  let twelveFrames = try XCTUnwrap(
+                      AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 12)
+                  )
+                  XCTAssertTrue(twelveFrames.didDownscale)
+                  XCTAssertLessThan(twelveFrames.width * twelveFrames.height, 4032 * 3024)
+                  XCTAssertLessThanOrEqual(twelveFrames.projectedSourceByteCount, twelveFrames.sourceByteBudget)
+
+                  XCTAssertNil(AGPanoramaEngine.focusStackMemoryPlan(width: 4032, height: 3024, frameCount: 1))
+                  XCTAssertNil(AGPanoramaEngine.focusStackMemoryPlan(width: 0, height: 3024, frameCount: 5))
+              }
+
+          """
+          if test_marker not in test_text:
+              raise SystemExit("Focus Stack regression test insertion point was not found.")
+          if "testFocusStackMemoryPlanCapsRetainedFullResolutionBuffers" not in test_text:
+              test_text = test_text.replace(test_marker, test_body + test_marker, 1)
+          test_path.write_text(test_text, encoding="utf-8")
 
           # Rebrand the copied CI workflow while preserving its build/test/package logic.
           workflow_path = root / ".github/workflows/ios-build.yml"
@@ -205,6 +442,12 @@ jobs:
           - Internal IGCam subsystem names retained where they are code/API identifiers.
           - The original source app icon is retained; no replacement art was provided or invented.
 
+          ## Verified source-code fix during migration
+
+          - Replaced Focus Stack's unbounded collection of full-resolution RGBA frames with a checked aggregate 128 MiB source-buffer budget. When the requested stack exceeds that budget, frames are uniformly resized before RGBA conversion; the 12-frame maximum no longer retains twelve full 12MP RGBA arrays.
+          - Added a regression test for two full-resolution 12MP frames, a 12-frame 12MP request, invalid dimensions and invalid frame counts.
+          - Updated the success message to show when memory budgeting downscaled the result.
+          - This bounds the retained source RGBA arrays, not the entire process working set. Encoded input frames, fused output, Core Image/GPU surfaces and PhotoKit may add memory; physical-device memory profiling remains required.
           ## Validation status
 
           CI below performs XcodeGen generation, Metal compilation, simulator XCTest, an unsigned
@@ -226,6 +469,9 @@ jobs:
               "README.md",
               "project.yml",
               ".github/workflows/ios-build.yml",
+              "AGiPhoneCamera/Panorama/AGPanoramaEngine.swift",
+              "AGiPhoneCamera/App/AppState.swift",
+              "Tests/IGCamTests/IGCamTests.swift",
           }
           modified.update(rebranded_test_paths)
           mismatches = []
