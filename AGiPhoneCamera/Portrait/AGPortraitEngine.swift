@@ -14,10 +14,10 @@ public final class AGPortraitEngine: @unchecked Sendable {
     /// beyond Apple's native default Portrait HEIC, so the software Portrait pipeline must bake
     /// those edits instead of returning the unbaked native HEIC fast path.
     public static func requiresSoftwareRender(for settings: AGPortraitSettings) -> Bool {
-        guard settings.isEnabled else { return false }
-        return settings.lightPreset != .none ||
-               settings.showDepthMap ||
-               abs(settings.simulatedFStop - 2.8) > 0.1
+        // Never replace Apple's native Portrait rendering with an imitation blur.
+        // AVFoundation supplies depth and Portrait Effects Matte; Apple Photos keeps
+        // the editable focus/aperture controls in the saved HEIF when supported.
+        return false
     }
 
     /// Converts an `AVDepthData` disparity map into a resized `CIImage` in `DisparityFloat32`.
