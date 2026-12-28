@@ -92,7 +92,7 @@ public final class AGCapabilityManager: @unchecked Sendable {
             // Query RAW accurately per physical device — only reuse `photoOutput` for its actual active lens!
             let rawCheck: (bayer: Bool, proRAW: Bool)
             if let po = photoOutput, activeDeviceUniqueID == device.uniqueID {
-                let bayer = !po.availableRawPhotoPixelFormatTypes.filter { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }.isEmpty
+                let bayer = po.availableRawPhotoPixelFormatTypes.contains { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
                 rawCheck = (bayer, po.isAppleProRAWSupported)
             } else {
                 rawCheck = Self.deviceSupportsRAW(device)
@@ -192,7 +192,7 @@ public final class AGCapabilityManager: @unchecked Sendable {
             let mp = Int((Double(maxDim.width) * Double(maxDim.height) / 1_000_000.0).rounded())
             let rawCheck: (bayer: Bool, proRAW: Bool)
             if let po = photoOutput, activeDeviceUniqueID == front.uniqueID {
-                let bayer = !po.availableRawPhotoPixelFormatTypes.filter { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }.isEmpty
+                let bayer = po.availableRawPhotoPixelFormatTypes.contains { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
                 rawCheck = (bayer, po.isAppleProRAWSupported)
             } else {
                 rawCheck = Self.deviceSupportsRAW(front)
@@ -223,7 +223,7 @@ public final class AGCapabilityManager: @unchecked Sendable {
         let depthSupported = photoOutput?.isDepthDataDeliverySupported ?? anyDepth
         let matteTypes = (photoOutput?.availableSemanticSegmentationMatteTypes ?? []).map { $0.rawValue }
         if let po = photoOutput {
-            if !po.availableRawPhotoPixelFormatTypes.isEmpty { anyBayer = true }
+            if po.availableRawPhotoPixelFormatTypes.contains(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }) { anyBayer = true }
             if po.isAppleProRAWSupported { anyProRAW = true }
         }
 
@@ -332,7 +332,7 @@ public final class AGCapabilityManager: @unchecked Sendable {
         session.addInput(input)
         session.addOutput(output)
         session.commitConfiguration()
-        let bayer = !output.availableRawPhotoPixelFormatTypes.filter { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }.isEmpty
+        let bayer = output.availableRawPhotoPixelFormatTypes.contains { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
         let pro = output.isAppleProRAWSupported
         return (bayer, pro)
     }

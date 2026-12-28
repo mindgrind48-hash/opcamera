@@ -295,7 +295,7 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
 
         let lifecycle = AGBracketCaptureLifecycleBox()
-        let watchdog = DispatchWorkItem { lifecycle.expire() }
+        let watchdog = DispatchWorkItem { [weak lifecycle] in lifecycle?.expire() }
         DispatchQueue.global(qos: .userInitiated).asyncAfter(
             deadline: .now() + .seconds(35),
             execute: watchdog
@@ -310,9 +310,9 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
                     onCaptureFinished: { [weak self] in
                         self?.removeDelegate(id: uniqueID)
                     }
-                ) { result in
+                ) { [weak lifecycle] result in
                     watchdog.cancel()
-                    lifecycle.markCompleted()
+                    lifecycle?.markCompleted()
                     continuation.resume(with: result)
                 }
 
@@ -814,6 +814,7 @@ private final class AGBracketCaptureLifecycleBox: @unchecked Sendable {
     func markCompleted() {
         lock.lock()
         state = .completed
+        proxy = nil
         lock.unlock()
     }
 }

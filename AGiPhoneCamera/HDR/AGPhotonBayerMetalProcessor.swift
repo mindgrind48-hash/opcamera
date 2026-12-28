@@ -13,7 +13,7 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
         self.renderer = renderer
     }
 
-    public func fuse(_ frames: [AGCapturedFrameData]) -> AGHDRFusionResult? {
+    public func fuse(_ frames: [AGCapturedFrameData], level: AGHDRLevel) -> AGHDRFusionResult? {
         let buffers = frames.compactMap(\.bayerRawBuffer)
         guard frames.count >= 2,
               frames.count <= OPCameraTuningConfig.PhotonHDR.maximumBracketFrames,

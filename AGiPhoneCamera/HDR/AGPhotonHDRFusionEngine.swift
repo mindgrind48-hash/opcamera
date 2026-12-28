@@ -73,7 +73,7 @@ public final class AGPhotonHDRFusionEngine: @unchecked Sendable {
         // Prefer a true Bayer-mosaic merge. The data is read from AVCapturePhoto.pixelBuffer
         // and merged before demosaicing; no CIRAWFilter-produced RGB frames enter this path.
         if frames.allSatisfy({ $0.bayerRawBuffer != nil }),
-           let mosaicFusion = bayerProcessor.fuse(frames) {
+           let mosaicFusion = bayerProcessor.fuse(frames, level: level) {
             return mosaicFusion
         }
 
