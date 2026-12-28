@@ -21,6 +21,28 @@ public enum IGVideoError: LocalizedError {
     }
 }
 
+private final class IGWriterFinishContext: @unchecked Sendable {
+    // AVFoundation writer objects are not declared Sendable by Apple. This context is
+    // created while the submission gate is locked and consumed only by the serial writerQueue
+    // after closeAndEnqueue has placed a barrier behind all accepted append operations.
+    let writer: AVAssetWriter
+    let videoInput: AVAssetWriterInput
+    let audioInput: AVAssetWriterInput
+    let adaptor: AVAssetWriterInputPixelBufferAdaptor
+
+    init(
+        writer: AVAssetWriter,
+        videoInput: AVAssetWriterInput,
+        audioInput: AVAssetWriterInput,
+        adaptor: AVAssetWriterInputPixelBufferAdaptor
+    ) {
+        self.writer = writer
+        self.videoInput = videoInput
+        self.audioInput = audioInput
+        self.adaptor = adaptor
+    }
+}
+
 @MainActor
 public final class AGVideoEngine: ObservableObject {
     @Published public private(set) var isRecording = false
@@ -121,11 +143,13 @@ public final class AGVideoEngine: ObservableObject {
             return true
         }
 
-        func currentHandlesForFinish() -> (vIn: AVAssetWriterInput, aIn: AVAssetWriterInput, adaptor: AVAssetWriterInputPixelBufferAdaptor)? {
+        func currentFinishContext() -> IGWriterFinishContext? {
             lock.lock()
             defer { lock.unlock() }
-            guard let v = videoInput, let a = audioInput, let ad = adaptor else { return nil }
-            return (v, a, ad)
+            guard let w = writer, let v = videoInput, let a = audioInput, let ad = adaptor else {
+                return nil
+            }
+            return IGWriterFinishContext(writer: w, videoInput: v, audioInput: a, adaptor: ad)
         }
 
         func clear() {
@@ -683,7 +707,7 @@ public final class AGVideoEngine: ObservableObject {
         // Atomically close new submissions, asynchronously drain any buffered video/audio via
         // `requestMediaDataWhenReady(on: writerQueue)` (1.5 s bounded deadline), explicitly count
         // any un-drained remainder on timeout/failure, and mark each input finished exactly once!
-        let finishHandles = gate.currentHandlesForFinish()
+        let finishContext = gate.currentFinishContext()
         let didStartSession = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             final class FinishDrainState: @unchecked Sendable {
                 var videoDone = false
@@ -693,19 +717,19 @@ public final class AGVideoEngine: ObservableObject {
             }
             let drainState = FinishDrainState()
 
-            gate.closeAndEnqueue(writerQueue) { [weak self] in
+            gate.closeAndEnqueue(writerQueue) { [weak self, finishContext] in
                 guard let self else {
                     cont.resume(returning: false)
                     return
                 }
-                guard let vIn = finishHandles?.vIn, let aIn = finishHandles?.aIn, let adaptor = finishHandles?.adaptor else {
+                guard let finishContext else {
                     self.backpressure.recordVideoWriterBusyDrops(self.retryBuffers.video.discardAll())
                     self.backpressure.recordAudioWriterBusyDrops(self.retryBuffers.audio.discardAll())
                     cont.resume(returning: self.gate.hasStartedSession())
                     return
                 }
 
-                func resumeIfBothDone() {
+                let resumeIfBothDone: @Sendable () -> Void = {
                     guard drainState.videoDone && drainState.audioDone && !drainState.resumed else { return }
                     drainState.resumed = true
                     drainState.timeoutItem?.cancel()
@@ -714,7 +738,7 @@ public final class AGVideoEngine: ObservableObject {
                     cont.resume(returning: self.gate.hasStartedSession())
                 }
 
-                func finishVideo() {
+                let finishVideo: @Sendable () -> Void = {
                     guard !drainState.videoDone else { return }
                     drainState.videoDone = true
                     let dropped = self.retryBuffers.video.discardAll()
@@ -722,13 +746,13 @@ public final class AGVideoEngine: ObservableObject {
                         self.backpressure.recordVideoWriterBusyDrops(dropped)
                         AGLogger.video.warning("Stop drain dropped \(dropped) buffered video frame(s) after writer stall/failure.")
                     }
-                    if writer.status == .writing {
-                        vIn.markAsFinished()
+                    if finishContext.writer.status == .writing {
+                        finishContext.videoInput.markAsFinished()
                     }
                     resumeIfBothDone()
                 }
 
-                func finishAudio() {
+                let finishAudio: @Sendable () -> Void = {
                     guard !drainState.audioDone else { return }
                     drainState.audioDone = true
                     let dropped = self.retryBuffers.audio.discardAll()
@@ -736,31 +760,46 @@ public final class AGVideoEngine: ObservableObject {
                         self.backpressure.recordAudioWriterBusyDrops(dropped)
                         AGLogger.video.warning("Stop drain dropped \(dropped) buffered audio sample(s) after writer stall/failure.")
                     }
-                    if writer.status == .writing {
-                        aIn.markAsFinished()
+                    if finishContext.writer.status == .writing {
+                        finishContext.audioInput.markAsFinished()
                     }
                     resumeIfBothDone()
                 }
 
-                // Initial immediate drain pass
-                self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, gate: self.gate, backpressure: self.backpressure) {
-                    self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining trailing video frame.")
+                // Initial immediate drain pass.
+                self.retryBuffers.drainVideo(
+                    into: finishContext.videoInput,
+                    adaptor: finishContext.adaptor,
+                    writer: finishContext.writer,
+                    gate: self.gate,
+                    backpressure: self.backpressure
+                ) {
+                    self.reportWriterFailureIfNeeded(
+                        writer: finishContext.writer,
+                        fallback: "Failed draining trailing video frame."
+                    )
                 }
-                self.retryBuffers.drainAudio(into: aIn, writer: writer, backpressure: self.backpressure) {
-                    self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining trailing audio sample.")
+                self.retryBuffers.drainAudio(
+                    into: finishContext.audioInput,
+                    writer: finishContext.writer,
+                    backpressure: self.backpressure
+                ) {
+                    self.reportWriterFailureIfNeeded(
+                        writer: finishContext.writer,
+                        fallback: "Failed draining trailing audio sample."
+                    )
                 }
 
-                if writer.status != .writing || self.retryBuffers.video.isEmpty {
+                if finishContext.writer.status != .writing || self.retryBuffers.video.isEmpty {
                     finishVideo()
                 }
-                if writer.status != .writing || self.retryBuffers.audio.isEmpty {
+                if finishContext.writer.status != .writing || self.retryBuffers.audio.isEmpty {
                     finishAudio()
                 }
                 if drainState.resumed { return }
 
-                // Bounded 1.5 s deadline guarantees recording stop can never deadlock on a wedged writer
-                let timeout = DispatchWorkItem { [weak self] in
-                    guard self != nil else { return }
+                // Bounded 1.5 s deadline guarantees recording stop can never deadlock on a wedged writer.
+                let timeout = DispatchWorkItem { [finishVideo, finishAudio] in
                     finishVideo()
                     finishAudio()
                 }
@@ -768,12 +807,21 @@ public final class AGVideoEngine: ObservableObject {
                 self.writerQueue.asyncAfter(deadline: .now() + 1.5, execute: timeout)
 
                 if !drainState.videoDone {
-                    vIn.requestMediaDataWhenReady(on: self.writerQueue) { [weak self] in
+                    finishContext.videoInput.requestMediaDataWhenReady(on: self.writerQueue) { [weak self, finishContext, finishVideo, finishAudio] in
                         guard let self, !drainState.videoDone else { return }
-                        self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, gate: self.gate, backpressure: self.backpressure) {
-                            self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining trailing video frame.")
+                        self.retryBuffers.drainVideo(
+                            into: finishContext.videoInput,
+                            adaptor: finishContext.adaptor,
+                            writer: finishContext.writer,
+                            gate: self.gate,
+                            backpressure: self.backpressure
+                        ) {
+                            self.reportWriterFailureIfNeeded(
+                                writer: finishContext.writer,
+                                fallback: "Failed draining trailing video frame."
+                            )
                         }
-                        if writer.status != .writing {
+                        if finishContext.writer.status != .writing {
                             finishVideo()
                             finishAudio()
                         } else if self.retryBuffers.video.isEmpty {
@@ -782,12 +830,19 @@ public final class AGVideoEngine: ObservableObject {
                     }
                 }
                 if !drainState.audioDone {
-                    aIn.requestMediaDataWhenReady(on: self.writerQueue) { [weak self] in
+                    finishContext.audioInput.requestMediaDataWhenReady(on: self.writerQueue) { [weak self, finishContext, finishVideo, finishAudio] in
                         guard let self, !drainState.audioDone else { return }
-                        self.retryBuffers.drainAudio(into: aIn, writer: writer, backpressure: self.backpressure) {
-                            self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining trailing audio sample.")
+                        self.retryBuffers.drainAudio(
+                            into: finishContext.audioInput,
+                            writer: finishContext.writer,
+                            backpressure: self.backpressure
+                        ) {
+                            self.reportWriterFailureIfNeeded(
+                                writer: finishContext.writer,
+                                fallback: "Failed draining trailing audio sample."
+                            )
                         }
-                        if writer.status != .writing {
+                        if finishContext.writer.status != .writing {
                             finishVideo()
                             finishAudio()
                         } else if self.retryBuffers.audio.isEmpty {
