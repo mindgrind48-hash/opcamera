@@ -296,6 +296,7 @@ jobs:
         id: classify
         env:
           GH_TOKEN: ${{ github.token }}
+          RUNNER_RETRY: ${{ github.event.inputs.runner_retry || 'false' }}
         run: |
           set -euo pipefail
 
@@ -365,9 +366,5 @@ jobs:
           echo "GitHub did not allocate macos-26-intel. Dispatching one fresh workflow run on $REF_NAME."
           # Re-running an individual job while its parent workflow is still active
           # returns HTTP 403. A workflow_dispatch creates a separate run instead.
-          # runner_retry=true prevents that new run from recursively retrying.
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/workflows/ios-build.yml/dispatches" \\
-            -f "ref=${REF_NAME}" \\
-            -f "inputs[runner_retry]=true" \\
-            -f "inputs[create_release]=false"
-          echo "Dispatched the one-time retry. The new run will use the required macos-26-intel runner."
+          # runner_retry=true prevents the new run from recursively retrying.
+          gh workflow run ios-build.yml --ref "$REF_NAME" -f runner_retry=true -f create_release=false          echo "Dispatched the one-time retry. The new run will use the required macos-26-intel runner."
