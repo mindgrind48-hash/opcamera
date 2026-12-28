@@ -46,3 +46,7 @@ See [Feature Inventory](Documentation/ARCHITECTURE/FEATURE_INVENTORY.md), [Archi
 ## Third-party notices
 
 StylePortCore and its resources remain in `Vendor/StylePortCore`. Preserve [Vendor/StylePortCore/LICENSE](Vendor/StylePortCore/LICENSE) and [NOTICE.md](NOTICE.md) when distributing.
+
+## iOS App Identifier
+
+- Bundle identifier: `com.mindgrind.igcam`
