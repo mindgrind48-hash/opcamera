@@ -1,8 +1,22 @@
 import Foundation
 import SwiftUI
 import CoreImage
+import CoreVideo
 import Combine
 import UIKit
+
+/// Immutable, retained handoff for Core Video frames crossing Dispatch/actor boundaries.
+/// The capture buffer is read-only after delivery; this wrapper keeps it alive while workers use it.
+private final class IGSendablePixelBuffer: @unchecked Sendable {
+    let value: CVPixelBuffer
+    init(_ value: CVPixelBuffer) { self.value = value }
+}
+
+/// CIImage is immutable; this wrapper makes the cross-actor handoff explicit.
+private final class IGSendableCIImage: @unchecked Sendable {
+    let value: CIImage
+    init(_ value: CIImage) { self.value = value }
+}
 
 @MainActor
 public final class AppState: ObservableObject {
@@ -82,8 +96,9 @@ public final class AppState: ObservableObject {
     private let previewQueue = DispatchQueue(label: "com.mindgrind.igcam.preview", qos: .userInteractive)
     private let visionQueue = DispatchQueue(label: "com.mindgrind.igcam.vision", qos: .utility)
     private let videoBakeQueue = DispatchQueue(label: "com.mindgrind.igcam.videobake", qos: .userInitiated)
-    private let stateLock = NSLock()
-    private var pipelineState = PipelineStateSnapshot()
+    nonisolated private let stateLock = NSLock()
+    /// Every read/write is performed inside withPipelineState while stateLock is held.
+    nonisolated(unsafe) private var pipelineState = PipelineStateSnapshot()
     private let panoramaTracker = IGPanoramaSessionTracker()
     private var configCancellables: Set<AnyCancellable> = []
 
@@ -100,7 +115,7 @@ public final class AppState: ObservableObject {
     private var focusStackTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
-    private func withPipelineState<T>(_ body: (inout PipelineStateSnapshot) -> T) -> T {
+    nonisolated private func withPipelineState<T>(_ body: (inout PipelineStateSnapshot) -> T) -> T {
         stateLock.lock()
         defer { stateLock.unlock() }
         return body(&pipelineState)
@@ -399,6 +414,7 @@ public final class AppState: ObservableObject {
 
         camera.callbacks.setVideoFrameHandler { [weak self] pixelBuffer, pts in
             guard let self else { return }
+            let pixelBufferBox = IGSendablePixelBuffer(pixelBuffer)
 
             // Bounded FIFO queue (max 4 in-flight frames) for opt-in baked video effects;
             // explicitly counts & logs any overflow drop instead of silently pretending full FPS!
@@ -430,9 +446,8 @@ public final class AppState: ObservableObject {
                     AGLogger.video.warning("Baked video queue full (max \(Self.maxPendingVideoBakeFrames)); dropped frame to bound memory.")
                 }
             case .enqueue(let cfgIn, let comparing, let skinMask, let depthMap, let normDepthMap, let liveBeauty):
-                self.videoBakeQueue.async { [weak self] in
+                self.videoBakeQueue.async { [weak self, pixelBufferBox] in
                     guard let self else { return }
-                    defer { self.withPipelineState { $0.pendingVideoBakeFrames = max(0, $0.pendingVideoBakeFrames - 1) } }
                     autoreleasepool {
                         var cfg = cfgIn
                         if liveBeauty && !cfg.beauty.isEnabled {
@@ -440,10 +455,18 @@ public final class AppState: ObservableObject {
                         }
                         // Fast zero-copy path when no effect actually needs Core Image work
                         if comparing || !cfg.hasAnyActiveProcessing {
-                            self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
+                            // Keep the in-flight budget reserved until MainActor submits this
+                            // frame to the writer's serial queue.
+                            Task { @MainActor [weak self, pixelBufferBox] in
+                                guard let self else { return }
+                                self.videoEngine.appendVideoFrame(pixelBufferBox.value, presentationTime: pts)
+                                self.withPipelineState { st in
+                                    st.pendingVideoBakeFrames = max(0, st.pendingVideoBakeFrames - 1)
+                                }
+                            }
                             return
                         }
-                        let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+                        let fullCI = CIImage(cvPixelBuffer: pixelBufferBox.value)
                         let outCI = self.pipeline.process(
                             fullCI,
                             configuration: cfg,
@@ -452,7 +475,14 @@ public final class AppState: ObservableObject {
                             normalizedDepthMap: normDepthMap,
                             isFinalCapture: false
                         )
-                        self.videoEngine.appendVideoCIImage(outCI, sourceBuffer: pixelBuffer, presentationTime: pts)
+                        let outputBox = IGSendableCIImage(outCI)
+                        Task { @MainActor [weak self, pixelBufferBox, outputBox] in
+                            guard let self else { return }
+                            self.videoEngine.appendVideoCIImage(outputBox.value, sourceBuffer: pixelBufferBox.value, presentationTime: pts)
+                            self.withPipelineState { st in
+                                st.pendingVideoBakeFrames = max(0, st.pendingVideoBakeFrames - 1)
+                            }
+                        }
                     }
                 }
             }
@@ -466,12 +496,12 @@ public final class AppState: ObservableObject {
             }
             guard let s = snap else { return }
 
-            self.previewQueue.async { [weak self] in
+            self.previewQueue.async { [weak self, pixelBufferBox] in
                 guard let self else { return }
                 defer { self.withPipelineState { $0.isPreviewBusy = false } }
 
                 autoreleasepool {
-                    let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+                    let fullCI = CIImage(cvPixelBuffer: pixelBufferBox.value)
                     let fullMaxEdge = max(fullCI.extent.width, fullCI.extent.height)
 
                     // Per-session Panorama accounting: late renders strictly affect ONLY their own sessionID!
