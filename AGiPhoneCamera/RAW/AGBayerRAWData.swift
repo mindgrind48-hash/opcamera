@@ -199,6 +199,8 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         let neutral = numbers(kCGImagePropertyDNGAsShotNeutral)
         let colorMatrix1 = numbers(kCGImagePropertyDNGColorMatrix1)
         let colorMatrix2 = numbers(kCGImagePropertyDNGColorMatrix2)
+        let forwardMatrix1 = numbers(kCGImagePropertyDNGForwardMatrix1)
+        let forwardMatrix2 = numbers(kCGImagePropertyDNGForwardMatrix2)
         let illuminant1 = numbers(kCGImagePropertyDNGCalibrationIlluminant1).first ?? 0
         let illuminant2 = numbers(kCGImagePropertyDNGCalibrationIlluminant2).first ?? 0
 
@@ -213,6 +215,14 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
             illuminant2: illuminant2,
             asShotNeutral: neutral
         )
+        let estimatedTemperature = whitePointTemperature(matrix: colorMatrix, asShotNeutral: neutral)
+        let forwardMatrix = Self.preferredForwardMatrix(
+            matrix1: forwardMatrix1,
+            illuminant1: illuminant1,
+            matrix2: forwardMatrix2,
+            illuminant2: illuminant2,
+            estimatedTemperature: estimatedTemperature
+        )
 
         var gains = SIMD3<Float>(1, 1, 1)
         if neutral.count >= 3,
@@ -224,10 +234,18 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
 
         var cameraToP3 = [Float](repeating: 0, count: 9)
         var calibrated = false
-        if colorMatrix.count >= 9,
-           let cameraToXYZ = invert3x3(Array(colorMatrix.prefix(9))) {
-            // DNG ColorMatrix maps XYZ D50 to camera-native RGB. Invert it, adapt
-            // XYZ D50 to D65, then convert XYZ D65 to linear Display P3.
+        let cameraToXYZD50: [Float]?
+        if forwardMatrix.count >= 9 {
+            // DNG ForwardMatrix maps white-balanced camera RGB directly to XYZ D50.
+            cameraToXYZD50 = Array(forwardMatrix.prefix(9))
+        } else {
+            // DNG ColorMatrix maps XYZ D50 to camera-native RGB; invert as fallback.
+            cameraToXYZD50 = colorMatrix.count >= 9
+                ? invert3x3(Array(colorMatrix.prefix(9)))
+                : nil
+        }
+
+        if let cameraToXYZ = cameraToXYZD50 {
             let d50ToD65: [Float] = [
                 0.9555766, -0.0230393, 0.0631636,
                 -0.0282895, 1.0099416, 0.0210077,
@@ -265,6 +283,28 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         guard let valid1 else { return valid2 ?? [] }
         guard let valid2,
               let estimatedTemperature = whitePointTemperature(matrix: valid1, asShotNeutral: asShotNeutral),
+              let temp1 = nominalIlluminantTemperature(illuminant1),
+              let temp2 = nominalIlluminantTemperature(illuminant2) else {
+            return valid1
+        }
+        let error1 = abs(log(max(estimatedTemperature, 1) / temp1))
+        let error2 = abs(log(max(estimatedTemperature, 1) / temp2))
+        return error2 < error1 ? valid2 : valid1
+    }
+
+    static func preferredForwardMatrix(
+        matrix1: [Float],
+        illuminant1: Float,
+        matrix2: [Float],
+        illuminant2: Float,
+        estimatedTemperature: Float?
+    ) -> [Float] {
+        let valid1 = matrix1.count >= 9 ? Array(matrix1.prefix(9)) : nil
+        let valid2 = matrix2.count >= 9 ? Array(matrix2.prefix(9)) : nil
+        guard let valid1 else { return valid2 ?? [] }
+        guard let valid2,
+              let estimatedTemperature,
+              estimatedTemperature.isFinite,
               let temp1 = nominalIlluminantTemperature(illuminant1),
               let temp2 = nominalIlluminantTemperature(illuminant2) else {
             return valid1

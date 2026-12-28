@@ -55,6 +55,28 @@ final class AGPhotonBayerMathTests: XCTestCase {
         XCTAssertEqual(bggr.z, 64, accuracy: 0.001)
     }
 
+    func testForwardMatrixSelectionUsesClosestCalibrationIlluminant() {
+        let daylight = [Float](repeating: 1, count: 9)
+        let tungsten = [Float](repeating: 2, count: 9)
+        let selected = AGBayerRAWCalibration.preferredForwardMatrix(
+            matrix1: daylight,
+            illuminant1: 1,
+            matrix2: tungsten,
+            illuminant2: 3,
+            estimatedTemperature: 3_000
+        )
+        XCTAssertEqual(selected, tungsten)
+
+        let single = AGBayerRAWCalibration.preferredForwardMatrix(
+            matrix1: [],
+            illuminant1: 1,
+            matrix2: tungsten,
+            illuminant2: 3,
+            estimatedTemperature: nil
+        )
+        XCTAssertEqual(single, tungsten)
+    }
+
     func testBlackLevelSubtractionAndWhiteLevelNormalization() {
         XCTAssertEqual(
             AGPhotonBayerMetalProcessor.normalizedSample(raw: 512, blackLevel: 512, whiteLevel: 16_383),
