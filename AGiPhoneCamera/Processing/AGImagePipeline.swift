@@ -81,7 +81,7 @@ public final class AGImagePipeline: @unchecked Sendable {
             effectiveBeauty.detailRestoration = max(effectiveBeauty.detailRestoration, 0.55)
         }
         if effectiveBeauty.hasActiveEffect {
-            image = beautyEngine.apply(image, settings: effectiveBeauty, skinMask: skinMask, isLivePreview: !isFinalCapture)
+            image = beautyEngine.apply(image, settings: effectiveBeauty, skinMask: skinMask, hairMask: hairMask, isLivePreview: !isFinalCapture)
         }
 
         // 3. Portrait is deliberately NOT software-blurred here. The capture path

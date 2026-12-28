@@ -3,7 +3,7 @@ import Vision
 import CoreImage
 import CoreGraphics
 
-public struct AGDetectedFaceRegions: Sendable {
+public struct AGDetectedFaceRegions: @unchecked Sendable {
     public let imageSize: CGSize
     public let faceBounds: [CGRect]      // Pixel coordinates (bottom-left Core Image origin)
     public let protectedPolygons: [[CGPoint]] // Eyes, eyebrows, lips, inner mouth, pupils (never smoothed!)

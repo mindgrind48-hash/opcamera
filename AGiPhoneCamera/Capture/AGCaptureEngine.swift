@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 import UIKit
 import CoreVideo
 
-public struct AGCapturedFrameData: Sendable {
+public struct AGCapturedFrameData: @unchecked Sendable {
     public let processedData: Data?
     public let rawDNGData: Data?
     public let bayerRawBuffer: AGBayerRAWBuffer?
@@ -634,6 +634,15 @@ private final class AGBracketCaptureDelegateProxy: AGPhotoCaptureDelegateProxy {
         super.init(expectedFormat: format, wasFallback: false, fallbackNote: nil, exposureBiasUsed: 0) { _ in }
     }
 
+    private func orientedMatteImage(_ pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CIImage {
+        let oriented = CIImage(cvPixelBuffer: pixelBuffer)
+            .oriented(forExifOrientation: Int32(orientation.rawValue))
+        let extent = oriented.extent
+        return oriented.transformed(
+            by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
+        )
+    }
+
     override func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error {
             complete(.failure(error))
@@ -650,16 +659,23 @@ private final class AGBracketCaptureDelegateProxy: AGPhotoCaptureDelegateProxy {
 
         let rawBuffer = photo.isRawPhoto ? AGBayerRAWBuffer.copy(from: photo.pixelBuffer) : nil
         let rawData = photo.isRawPhoto ? photo.fileDataRepresentation() : nil
+        let orientationRaw = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
+        let captureOrientation = CGImagePropertyOrientation(rawValue: orientationRaw) ?? .up
+        let orientedPortraitMatte = photo.portraitEffectsMatte?.applyingExifOrientation(captureOrientation)
         let frame = AGCapturedFrameData(
             processedData: photo.isRawPhoto ? nil : photo.fileDataRepresentation(),
             rawDNGData: rawData,
             bayerRawBuffer: rawBuffer,
             livePhotoMovieURL: nil,
-            depthData: photo.depthData,
-            portraitEffectsMatte: photo.portraitEffectsMatte,
-            skinMatteCIImage: photo.semanticSegmentationMatte(for: .skin).map { CIImage(cvPixelBuffer: $0.mattingImage) },
-            hairMatteCIImage: photo.semanticSegmentationMatte(for: .hair).map { CIImage(cvPixelBuffer: $0.mattingImage) },
-            portraitMatteCIImage: photo.portraitEffectsMatte.map { CIImage(cvPixelBuffer: $0.mattingImage) },
+            depthData: photo.depthData?.applyingExifOrientation(captureOrientation),
+            portraitEffectsMatte: orientedPortraitMatte,
+            skinMatteCIImage: photo.semanticSegmentationMatte(for: .skin).map {
+                orientedMatteImage($0.mattingImage, orientation: captureOrientation)
+            },
+            hairMatteCIImage: photo.semanticSegmentationMatte(for: .hair).map {
+                orientedMatteImage($0.mattingImage, orientation: captureOrientation)
+            },
+            portraitMatteCIImage: orientedPortraitMatte.map { CIImage(cvPixelBuffer: $0.mattingImage) },
             metadata: photo.metadata,
             formatUsed: expectedFormat,
             wasFallbackFromRAW: false,

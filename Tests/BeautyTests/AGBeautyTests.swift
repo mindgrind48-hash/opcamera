@@ -71,6 +71,57 @@ final class AGBeautyTests: XCTestCase {
         XCTAssertLessThan(liveLeftVariance, liveRightVariance * 0.5, "Live preview must apply skin smoothing inside the mask")
     }
 
+    func testHairMatteOverridesOverlappingSkinMask() throws {
+        let w = 64, h = 64
+        var bytes = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let delta: Int = ((x + y) % 2 == 0) ? 20 : -20
+                let off = (y * w + x) * 4
+                bytes[off] = UInt8(AGMath.clamp(210 + delta, min: 0, max: 255))
+                bytes[off + 1] = UInt8(AGMath.clamp(162 + delta, min: 0, max: 255))
+                bytes[off + 2] = UInt8(AGMath.clamp(134 + delta, min: 0, max: 255))
+            }
+        }
+        let input = CIImage(cgImage: makeCG(bytes: bytes, w: w, h: h))
+        let whiteMaskBytes = [UInt8](repeating: 255, count: w * h)
+        let hairMaskBytes = (0..<(w * h)).map { index -> UInt8 in
+            let x = index % w
+            return x >= w / 2 ? 255 : 0
+        }
+        func makeMask(_ values: [UInt8]) -> CIImage {
+            let cg = CGImage(
+                width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                provider: CGDataProvider(data: Data(values) as CFData)!,
+                decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            )!
+            return CIImage(cgImage: cg)
+        }
+
+        var settings = AGBeautySettings()
+        settings.isEnabled = true
+        settings.skinSmoothing = 0.95
+        settings.skinTexture = 0.0
+        settings.detailRestoration = 0.0
+
+        let result = beauty.apply(
+            input,
+            settings: settings,
+            skinMask: makeMask(whiteMaskBytes),
+            hairMask: makeMask(hairMaskBytes)
+        )
+        let inputPixels = try XCTUnwrap(renderer.renderToRGBA8(input))
+        let outputPixels = try XCTUnwrap(renderer.renderToRGBA8(result))
+        let leftVariance = variance(outputPixels.bytes, w: w, xRange: 4..<24, yRange: 8..<56)
+        let rightVariance = variance(outputPixels.bytes, w: w, xRange: 40..<60, yRange: 8..<56)
+        let originalRightVariance = variance(inputPixels.bytes, w: w, xRange: 40..<60, yRange: 8..<56)
+
+        XCTAssertLessThan(leftVariance, originalRightVariance * 0.8, "Skin should be smoothed outside the hair matte.")
+        XCTAssertEqual(rightVariance, originalRightVariance, accuracy: 0.5, "Hair pixels must remain unchanged even when the skin matte overlaps them.")
+    }
+
     func testGCamStylePresetEnablesOriginalSkinProcessingWithTextureProtection() {
         var settings = AGBeautySettings()
         settings.apply(preset: .gcam)

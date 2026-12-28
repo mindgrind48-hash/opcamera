@@ -17,23 +17,38 @@ public final class AGBeautyEngine: @unchecked Sendable {
         _ input: CIImage,
         settings: AGBeautySettings,
         skinMask: CIImage?,
+        hairMask: CIImage? = nil,
         isLivePreview: Bool = false
     ) -> CIImage {
         guard settings.hasActiveEffect else { return input }
         let extent = input.extent
 
-        // Effective mask: during live preview NEVER fall back to a synchronous CPU pixel scan or full-white blur
-        // (avoids crashes, Jetsam spikes, and GPU stalls while Vision refreshes asynchronously in background).
-        let mask: CIImage
+        // Align incoming masks to the exact image extent; semantic mattes can be lower
+        // resolution than the captured image and can carry non-zero Core Image origins.
+        var mask: CIImage
         if let provided = skinMask {
-            mask = provided.cropped(to: extent)
+            mask = alignedMask(provided, to: extent)
         } else if isLivePreview {
             return input
         } else {
             guard let chromaMask = AGSkinSegmentationEngine.buildChromaSkinProbabilityMask(from: input, renderer: renderer) else {
                 return input
             }
-            mask = chromaMask.cropped(to: extent)
+            mask = alignedMask(chromaMask, to: extent)
+        }
+
+        // Hair is an unconditional exclusion, even when the skin matte overlaps hair strands.
+        if let hairMask,
+           let invert = CIFilter(name: "CIColorInvert"),
+           let blend = CIFilter(name: "CIBlendWithMask") {
+            let alignedHair = alignedMask(hairMask, to: extent)
+            invert.setValue(alignedHair, forKey: kCIInputImageKey)
+            if let hairExclusion = invert.outputImage {
+                blend.setValue(mask, forKey: kCIInputImageKey)
+                blend.setValue(CIImage(color: .black).cropped(to: extent), forKey: kCIInputBackgroundImageKey)
+                blend.setValue(hairExclusion, forKey: kCIInputMaskImageKey)
+                mask = blend.outputImage?.cropped(to: extent) ?? mask
+            }
         }
 
         // 1. Frequency-separation smoothing + blemish softening
@@ -99,6 +114,23 @@ public final class AGBeautyEngine: @unchecked Sendable {
         return blend.outputImage?.cropped(to: extent) ?? input
     }
 
+    private func alignedMask(_ mask: CIImage, to extent: CGRect) -> CIImage {
+        let source = mask.extent
+        guard source.width > 0, source.height > 0,
+              extent.width > 0, extent.height > 0 else {
+            return mask.cropped(to: extent)
+        }
+        let sx = extent.width / source.width
+        let sy = extent.height / source.height
+        return mask.transformed(
+            by: CGAffineTransform(
+                a: sx, b: 0, c: 0, d: sy,
+                tx: extent.minX - source.minX * sx,
+                ty: extent.minY - source.minY * sy
+            )
+        ).cropped(to: extent)
+    }
+
     /// Classical frequency separation:
     ///   lowFreq  = GaussianBlur(input, radius)
     ///   highFreq = input - lowFreq (fine pores & skin grain)
@@ -114,38 +146,37 @@ public final class AGBeautyEngine: @unchecked Sendable {
         guard let blur = CIFilter(name: "CIGaussianBlur") else { return input }
         blur.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
         blur.setValue(radius, forKey: kCIInputRadiusKey)
-        guard let lowFreq = blur.outputImage?.cropped(to: extent) else { return input }
+        guard let lowFrequency = blur.outputImage?.cropped(to: extent) else { return input }
 
-        // Keep natural pores by restoring high-frequency residual scaled by `skinTexture` & `detailRestoration`.
-        // Mathematically equivalent to `lowFreq + (input - lowFreq) * keepHigh` via linear alpha mix,
-        // avoiding negative clipping while staying 100% GPU-accelerated.
-        let keepHigh = AGMath.clamp(textureRetention * 0.65 + detailRestoration * 0.35, min: 0.0, max: 0.95)
-        let mixFactor = AGMath.clamp(smoothAmount * (1.0 - keepHigh * 0.68), min: 0.0, max: 0.88)
-
-        guard let alphaMat = CIFilter(name: "CIColorMatrix") else { return input }
-        alphaMat.setValue(lowFreq, forKey: kCIInputImageKey)
-        // Core Image uses premultiplied-alpha pixels. Scale RGB and alpha by the
-        // same mix factor; changing alpha alone produces invalid premultiplied
-        // colour and breaks the intended low-frequency/high-frequency blend.
-        let weight = CGFloat(mixFactor)
-        alphaMat.setValue(CIVector(x: weight, y: 0, z: 0, w: 0), forKey: "inputRVector")
-        alphaMat.setValue(CIVector(x: 0, y: weight, z: 0, w: 0), forKey: "inputGVector")
-        alphaMat.setValue(CIVector(x: 0, y: 0, z: weight, w: 0), forKey: "inputBVector")
-        alphaMat.setValue(CIVector(x: 0, y: 0, z: 0, w: weight), forKey: "inputAVector")
-        guard let weightedLow = alphaMat.outputImage,
-              let comp = CIFilter(name: "CISourceOverCompositing") else { return input }
-        comp.setValue(weightedLow, forKey: kCIInputImageKey)
-        comp.setValue(input, forKey: kCIInputBackgroundImageKey)
-        var out = comp.outputImage?.cropped(to: extent) ?? input
-
-        // Optional micro pore restoration via gentle high-radius unsharp mask when detailRestoration > 0.35
-        if detailRestoration > 0.35, let sharp = CIFilter(name: "CISharpenLuminance") {
-            sharp.setValue(out, forKey: kCIInputImageKey)
-            sharp.setValue((detailRestoration - 0.35) * 0.30, forKey: kCIInputSharpnessKey)
-            sharp.setValue(0.65, forKey: "inputRadius")
-            if let s = sharp.outputImage { out = s.cropped(to: extent) }
+        // True frequency separation: high = input - low; reconstruct low + high * retention,
+        // then blend the reconstructed image against the untouched source by smoothAmount.
+        let keepHigh = AGMath.clamp(
+            textureRetention * 0.65 + detailRestoration * 0.35,
+            min: 0.0,
+            max: 1.0
+        )
+        let amount = AGMath.clamp(smoothAmount, min: 0.0, max: 0.88)
+        let source = """
+        kernel vec4 agFrequencySeparation(
+            __sample source,
+            __sample lowFrequency,
+            float textureRetention,
+            float smoothAmount
+        ) {
+            vec3 highFrequency = source.rgb - lowFrequency.rgb;
+            vec3 reconstructed = lowFrequency.rgb + highFrequency * textureRetention;
+            vec3 result = mix(source.rgb, reconstructed, smoothAmount);
+            return vec4(result, source.a);
         }
-        return out
+        """
+        guard let kernel = CIColorKernel(source: source),
+              let separated = kernel.apply(
+                extent: extent,
+                arguments: [input, lowFrequency, NSNumber(value: keepHigh), NSNumber(value: amount)]
+              ) else {
+            return input
+        }
+        return separated.cropped(to: extent)
     }
 
     private func applyRednessCorrection(_ input: CIImage, amount: Double) -> CIImage {
