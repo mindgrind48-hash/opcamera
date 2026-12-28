@@ -622,8 +622,8 @@ static inline float agPhotonFrameAt(
     device const ushort *f3,
     device const ushort *f4
 ) {
-    int sx = x + agPhotonShiftX(index, p);
-    int sy = y + agPhotonShiftY(index, p);
+    int sx = clamp(x + agPhotonShiftX(index, p), 0, int(p.width) - 1);
+    int sy = clamp(y + agPhotonShiftY(index, p), 0, int(p.height) - 1);
     uint rowBytes = agPhotonRowBytes(index, p);
     float raw = 0.0f;
     switch (index) {
