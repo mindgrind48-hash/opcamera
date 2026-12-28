@@ -5,6 +5,10 @@ import CoreMedia
 import Combine
 import UIKit
 
+private struct AGNotificationObserverToken: @unchecked Sendable {
+    let token: NSObjectProtocol
+}
+
 @MainActor
 public final class AGCameraEngine: NSObject, ObservableObject {
     // MARK: Published State
@@ -173,8 +177,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     private weak var smartFramingDevice: AVCaptureDevice?
     private var smartFramingEnabledPreference: Bool = false
     private var suppressVideoDataRotation: Bool = false
-    private var thermalObserver: NSObjectProtocol?
-    private var sessionObservers: [NSObjectProtocol] = []
+    private var thermalObserver: AGNotificationObserverToken?
+    private var sessionObservers: [AGNotificationObserverToken] = []
     private var currentMirrorFrontPreference: Bool = true
     private var currentRotationAngle: CGFloat = 90.0
     private var currentIsMirrored: Bool = false
@@ -185,7 +189,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     public override init() {
         self.capabilityReport = AGCapabilityManager.shared.probeCapabilities()
         super.init()
-        thermalObserver = NotificationCenter.default.addObserver(
+        let thermalToken = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification,
             object: nil,
             queue: .main
@@ -194,15 +198,16 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 self?.thermalState = ProcessInfo.processInfo.thermalState
             }
         }
+        thermalObserver = AGNotificationObserverToken(token: thermalToken)
         installSessionLifecycleObservers()
     }
 
     deinit {
         if let thermalObserver {
-            NotificationCenter.default.removeObserver(thermalObserver)
+            NotificationCenter.default.removeObserver(thermalObserver.token)
         }
         for obs in sessionObservers {
-            NotificationCenter.default.removeObserver(obs)
+            NotificationCenter.default.removeObserver(obs.token)
         }
         sessionObservers.removeAll()
         callbacks.clearAll()
@@ -268,7 +273,11 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             Task { @MainActor [weak self] in self?.isRunning = false }
             self.callbacks.invokeLifecycleEvent(.runtimeError(err))
         }
-        sessionObservers = [interrupted, ended, runtimeErr]
+        sessionObservers = [
+            AGNotificationObserverToken(token: interrupted),
+            AGNotificationObserverToken(token: ended),
+            AGNotificationObserverToken(token: runtimeErr)
+        ]
     }
 
     // MARK: Authorization & Startup
