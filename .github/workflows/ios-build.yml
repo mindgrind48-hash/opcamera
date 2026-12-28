@@ -118,7 +118,7 @@ jobs:
           file "$APP_PATH/OPcamera" | tee build/CI/binary-info.txt
           grep -qi arm64 build/CI/binary-info.txt || { echo "ERROR: arm64 executable not found"; exit 1; }
           echo "=== Validate Info.plist ==="
-          python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print("Bundle ID:",p.get("CFBundleIdentifier")); print("Display Name:",p.get("CFBundleDisplayName")); print("Version:",p.get("CFBundleShortVersionString")); print("Minimum iOS:",p.get("MinimumOSVersion")); assert p.get("CFBundleIdentifier")=="com.mindgrind.opcamera"' "$APP_PATH/Info.plist"
+          python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print("Bundle ID:",p.get("CFBundleIdentifier")); print("Display Name:",p.get("CFBundleDisplayName")); print("Version:",p.get("CFBundleShortVersionString")); print("Minimum iOS:",p.get("MinimumOSVersion")); assert p.get("CFBundleIdentifier")=="com.mindgrind.igcam"' "$APP_PATH/Info.plist"
           echo "=== Validate required StylePortCore resources ==="
           test -f "$APP_PATH/Profiles/48-12/manifest.json"
           test -f "$APP_PATH/Profiles/45-15/manifest.json"
@@ -139,7 +139,7 @@ jobs:
           IPA_SIZE="$(wc -c < dist/OPcamera.ipa | xargs)"
           cat > dist/BUILD_INFO.txt <<EOF
           Application: OPcamera
-          Bundle ID: com.mindgrind.opcamera
+          Bundle ID: com.mindgrind.igcam
           Version: ${APP_VER}
           Build Number: ${GITHUB_RUN_NUMBER}
           Commit SHA: ${GITHUB_SHA}
