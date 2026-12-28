@@ -208,15 +208,16 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         let whiteByColor = channelLevels(from: whiteValues, pattern: cfaPattern, fallback: 16_383)
         let black = (blackByColor.x + blackByColor.y + blackByColor.z) / 3
         let white = (whiteByColor.x + whiteByColor.y + whiteByColor.z) / 3
-        let colorMatrix = preferredColorMatrix(
+        let whitePointReferenceMatrix = colorMatrix1.count >= 9 ? Array(colorMatrix1.prefix(9)) : colorMatrix2
+        let estimatedTemperature = whitePointTemperature(matrix: whitePointReferenceMatrix, asShotNeutral: neutral)
+        let colorMatrix = Self.interpolatedCalibrationMatrix(
             matrix1: colorMatrix1,
             illuminant1: illuminant1,
             matrix2: colorMatrix2,
             illuminant2: illuminant2,
-            asShotNeutral: neutral
+            estimatedTemperature: estimatedTemperature
         )
-        let estimatedTemperature = whitePointTemperature(matrix: colorMatrix, asShotNeutral: neutral)
-        let forwardMatrix = Self.preferredForwardMatrix(
+        let forwardMatrix = Self.interpolatedCalibrationMatrix(
             matrix1: forwardMatrix1,
             illuminant1: illuminant1,
             matrix2: forwardMatrix2,
@@ -271,28 +272,7 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         )
     }
 
-    private static func preferredColorMatrix(
-        matrix1: [Float],
-        illuminant1: Float,
-        matrix2: [Float],
-        illuminant2: Float,
-        asShotNeutral: [Float]
-    ) -> [Float] {
-        let valid1 = matrix1.count >= 9 ? Array(matrix1.prefix(9)) : nil
-        let valid2 = matrix2.count >= 9 ? Array(matrix2.prefix(9)) : nil
-        guard let valid1 else { return valid2 ?? [] }
-        guard let valid2,
-              let estimatedTemperature = whitePointTemperature(matrix: valid1, asShotNeutral: asShotNeutral),
-              let temp1 = nominalIlluminantTemperature(illuminant1),
-              let temp2 = nominalIlluminantTemperature(illuminant2) else {
-            return valid1
-        }
-        let error1 = abs(log(max(estimatedTemperature, 1) / temp1))
-        let error2 = abs(log(max(estimatedTemperature, 1) / temp2))
-        return error2 < error1 ? valid2 : valid1
-    }
-
-    static func preferredForwardMatrix(
+    static func interpolatedCalibrationMatrix(
         matrix1: [Float],
         illuminant1: Float,
         matrix2: [Float],
@@ -305,13 +285,22 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         guard let valid2,
               let estimatedTemperature,
               estimatedTemperature.isFinite,
-              let temp1 = nominalIlluminantTemperature(illuminant1),
-              let temp2 = nominalIlluminantTemperature(illuminant2) else {
+              let temperature1 = nominalIlluminantTemperature(illuminant1),
+              let temperature2 = nominalIlluminantTemperature(illuminant2) else {
             return valid1
         }
-        let error1 = abs(log(max(estimatedTemperature, 1) / temp1))
-        let error2 = abs(log(max(estimatedTemperature, 1) / temp2))
-        return error2 < error1 ? valid2 : valid1
+
+        // DNG dual-illuminant profiles interpolate in reciprocal colour temperature
+        // (mired space), not linearly in Kelvin.
+        let mired1 = 1.0 / temperature1
+        let mired2 = 1.0 / temperature2
+        let miredTarget = 1.0 / max(estimatedTemperature, 1)
+        let denominator = mired2 - mired1
+        guard denominator.isFinite, abs(denominator) > 1e-8 else { return valid1 }
+        let weight2 = min(max((miredTarget - mired1) / denominator, 0), 1)
+        return zip(valid1, valid2).map { first, second in
+            first + (second - first) * weight2
+        }
     }
 
     private static func nominalIlluminantTemperature(_ code: Float) -> Float? {
@@ -321,9 +310,10 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         case 3, 17: return 2_856
         case 10: return 6_500
         case 11: return 7_500
-        case 12: return 5_700
+        case 12: return 6_500
         case 13: return 5_000
         case 15: return 3_500
+        case 16: return 3_200
         case 18: return 4_874
         case 19: return 6_774
         case 20: return 5_503

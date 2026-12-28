@@ -77,6 +77,32 @@ final class AGPhotonBayerMathTests: XCTestCase {
         XCTAssertEqual(single, tungsten)
     }
 
+    func testDNGDualIlluminantMatricesInterpolateInReciprocalTemperature() {
+        let first = [Float](repeating: 0, count: 9)
+        let second = [Float](repeating: 1, count: 9)
+        let midpointTemperature: Float = 1 / ((1 / 5_500 + 1 / 2_856) / 2)
+
+        let midpoint = AGBayerRAWCalibration.interpolatedCalibrationMatrix(
+            matrix1: first,
+            illuminant1: 1,
+            matrix2: second,
+            illuminant2: 3,
+            estimatedTemperature: midpointTemperature
+        )
+        XCTAssertEqual(midpoint.count, 9)
+        XCTAssertEqual(midpoint[0], 0.5, accuracy: 0.002)
+
+        let warmEndpoint = AGBayerRAWCalibration.interpolatedCalibrationMatrix(
+            matrix1: first,
+            illuminant1: 1,
+            matrix2: second,
+            illuminant2: 3,
+            estimatedTemperature: 2_000
+        )
+        XCTAssertEqual(warmEndpoint, second)
+    }
+
+
     func testBlackLevelSubtractionAndWhiteLevelNormalization() {
         XCTAssertEqual(
             AGPhotonBayerMetalProcessor.normalizedSample(raw: 512, blackLevel: 512, whiteLevel: 16_383),
