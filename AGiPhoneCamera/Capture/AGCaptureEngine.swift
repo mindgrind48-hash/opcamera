@@ -295,11 +295,8 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
 
         let lifecycle = AGBracketCaptureLifecycleBox()
-        let watchdog = DispatchWorkItem { [weak lifecycle] in lifecycle?.expire() }
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(
-            deadline: .now() + .seconds(35),
-            execute: watchdog
-        )
+        let watchdog = AGBracketCaptureWatchdog(lifecycle: lifecycle)
+        watchdog.schedule(after: 35)
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -768,6 +765,27 @@ private final class AGBracketCaptureDelegateProxy: AGPhotoCaptureDelegateProxy {
         didCompleteRequest = true
         stateLock.unlock()
         bracketCompletion(result)
+    }
+}
+
+private final class AGBracketCaptureWatchdog: @unchecked Sendable {
+    private let workItem: DispatchWorkItem
+
+    init(lifecycle: AGBracketCaptureLifecycleBox) {
+        workItem = DispatchWorkItem { [weak lifecycle] in
+            lifecycle?.expire()
+        }
+    }
+
+    func schedule(after seconds: TimeInterval) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + seconds,
+            execute: workItem
+        )
+    }
+
+    func cancel() {
+        workItem.cancel()
     }
 }
 
