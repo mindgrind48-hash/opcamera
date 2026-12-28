@@ -42,6 +42,19 @@ final class AGPhotonBayerMathTests: XCTestCase {
         XCTAssertNil(frame.sample(x: 2, y: 0))
     }
 
+    func testDNGBlackAndWhiteLevelsAreGroupedByCFAColour() {
+        let levels: [Float] = [64, 32, 32, 48]
+        let rggb = AGBayerRAWCalibration.channelLevels(from: levels, pattern: .rggb, fallback: 0)
+        XCTAssertEqual(rggb.x, 64, accuracy: 0.001)
+        XCTAssertEqual(rggb.y, 32, accuracy: 0.001)
+        XCTAssertEqual(rggb.z, 48, accuracy: 0.001)
+
+        let bggr = AGBayerRAWCalibration.channelLevels(from: levels, pattern: .bggr, fallback: 0)
+        XCTAssertEqual(bggr.x, 48, accuracy: 0.001)
+        XCTAssertEqual(bggr.y, 32, accuracy: 0.001)
+        XCTAssertEqual(bggr.z, 64, accuracy: 0.001)
+    }
+
     func testBlackLevelSubtractionAndWhiteLevelNormalization() {
         XCTAssertEqual(
             AGPhotonBayerMetalProcessor.normalizedSample(raw: 512, blackLevel: 512, whiteLevel: 16_383),

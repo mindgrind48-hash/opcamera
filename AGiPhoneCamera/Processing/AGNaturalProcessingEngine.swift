@@ -8,6 +8,62 @@ public final class AGNaturalProcessingEngine: @unchecked Sendable {
 
     public init() {}
 
+    /// Local luminance tone mapping for Photon Bayer HDR. This path works in extended-linear
+    /// space and deliberately avoids the SDR 0...1 filmic 3D-LUT cube.
+    public func processPhotonHDR(_ input: CIImage, strength: Double) -> CIImage {
+        let amount = Float(AGMath.clamp(strength, min: 0.0, max: 1.0))
+        guard amount > 0.001 else { return input }
+        let extent = input.extent
+        let luminanceSource = """
+        kernel vec4 agPhotonLocalLuminance(__sample pixel) {
+            float value = dot(max(pixel.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            return vec4(value, value, value, 1.0);
+        }
+        """
+        let toneMapSource = """
+        kernel vec4 agPhotonLocalToneMap(__sample source, __sample localLuma, float strength) {
+            vec3 rgb = max(source.rgb, vec3(0.0));
+            float sceneLuma = max(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.00001);
+            float local = max(localLuma.r, 0.0001);
+            float compressedLocal = local / (1.0 + local * strength * 0.45);
+            float detail = sceneLuma - local;
+            float targetLuma = max(compressedLocal + detail * (1.0 - strength * 0.25), 0.0);
+            return vec4(rgb * (targetLuma / sceneLuma), source.a);
+        }
+        """
+        guard let lumaKernel = CIColorKernel(source: luminanceSource),
+              let lumaImage = lumaKernel.apply(extent: extent, arguments: [input]),
+              let blur = CIFilter(name: "CIGaussianBlur") else {
+            return input
+        }
+        let radius = max(4.0, min(48.0, Double(min(extent.width, extent.height)) * 0.012))
+        blur.setValue(lumaImage.clampedToExtent(), forKey: kCIInputImageKey)
+        blur.setValue(radius, forKey: kCIInputRadiusKey)
+        guard let localLuma = blur.outputImage?.cropped(to: extent),
+              let toneKernel = CIColorKernel(source: toneMapSource),
+              let output = toneKernel.apply(
+                extent: extent,
+                arguments: [input, localLuma, NSNumber(value: amount)]
+              ) else {
+            return input
+        }
+        return output.cropped(to: extent)
+    }
+
+    public static func localToneMappedLuminance(
+        sceneLuminance: Float,
+        localLuminance: Float,
+        strength: Float
+    ) -> Float {
+        guard sceneLuminance.isFinite, localLuminance.isFinite, strength.isFinite else { return 0 }
+        let scene = max(sceneLuminance, 0.00001)
+        let local = max(localLuminance, 0.0001)
+        let amount = min(max(strength, 0), 1)
+        let compressed = local / (1 + local * amount * 0.45)
+        let detail = scene - local
+        return max(compressed + detail * (1 - amount * 0.25), 0)
+    }
+
     /// Applies AG Pure / Natural / Smart HDR baseline tone mapping, Dynamic Range Enhancer,
     /// Processing Intensity (0–100%), and AG Tone Fusion highlight/shadow recovery.
     public func process(

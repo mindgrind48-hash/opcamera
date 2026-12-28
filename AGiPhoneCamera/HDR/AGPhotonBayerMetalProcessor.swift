@@ -50,7 +50,12 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
             abs(Double(frames[$0].exposureBiasUsed)) < abs(Double(frames[$1].exposureBiasUsed))
         } ?? (frames.count / 2)
         let reference = frames[referenceIndex]
-        let calibration = AGBayerRAWCalibration.read(from: reference.rawDNGData)
+        let calibration = AGBayerRAWCalibration.read(from: reference.rawDNGData, cfaPattern: first.pattern)
+        guard calibration.hasDNGColourCalibration else {
+            AGLogger.hdr.warning("Photon Bayer merge skipped because the DNG has no valid colour matrix; using the RAW-developed compatibility fallback.")
+            return nil
+        }
+
         let exposureScales = frames.map {
             Self.exposureScale(frame: $0, reference: reference)
         }
@@ -65,8 +70,8 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
                 candidate: buffers[index],
                 referenceScale: exposureScales[referenceIndex],
                 candidateScale: exposureScales[index],
-                blackLevel: calibration.blackLevel,
-                whiteLevel: calibration.whiteLevel
+                blackLevel: calibration.blackLevelByColor.y,
+                whiteLevel: calibration.whiteLevelByColor.y
             ) else {
                 AGLogger.hdr.warning("Photon Bayer alignment confidence was insufficient; using the RAW-developed fallback.")
                 return nil
@@ -149,6 +154,12 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
             referenceIndex: UInt32(referenceIndex),
             blackLevel: calibration.blackLevel,
             whiteLevel: calibration.whiteLevel,
+            blackLevelRed: calibration.blackLevelByColor.x,
+            blackLevelGreen: calibration.blackLevelByColor.y,
+            blackLevelBlue: calibration.blackLevelByColor.z,
+            whiteLevelRed: calibration.whiteLevelByColor.x,
+            whiteLevelGreen: calibration.whiteLevelByColor.y,
+            whiteLevelBlue: calibration.whiteLevelByColor.z,
             ghostThreshold: OPCameraTuningConfig.PhotonHDR.ghostThreshold
         )
 
@@ -204,11 +215,9 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
         // Keep the merged sensor-linear headroom, then reuse OPcamera's natural HDR
         // rendering stage so highlights roll off before conversion to the display colour space.
         let toneOptions = AGHDRFusionOptions(level: level)
-        let toneMapped = AGNaturalProcessingEngine().process(
+        let toneMapped = AGNaturalProcessingEngine().processPhotonHDR(
             image,
-            mode: .smartHDR,
-            processingIntensity: toneOptions.naturalToneMappingStrength * 75.0,
-            dynamicRangeLevel: level == .strong ? .medium : .light
+            strength: toneOptions.naturalToneMappingStrength
         )
         let aligned = translations.enumerated().filter {
             $0.offset != referenceIndex && ($0.element.x != 0 || $0.element.y != 0)
@@ -466,6 +475,12 @@ private struct AGPhotonBayerMergeParameters {
     var referenceIndex: UInt32
     var blackLevel: Float
     var whiteLevel: Float
+    var blackLevelRed: Float
+    var blackLevelGreen: Float
+    var blackLevelBlue: Float
+    var whiteLevelRed: Float
+    var whiteLevelGreen: Float
+    var whiteLevelBlue: Float
     var ghostThreshold: Float
 }
 

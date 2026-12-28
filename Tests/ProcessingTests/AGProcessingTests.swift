@@ -60,6 +60,25 @@ final class AGProcessingTests: XCTestCase {
         XCTAssertLessThanOrEqual(hi, 1.0)
     }
 
+    func testPhotonLocalToneMapperPreservesExtendedHighlightHeadroom() {
+        let mapped = AGNaturalProcessingEngine.localToneMappedLuminance(
+            sceneLuminance: 2.2,
+            localLuminance: 1.0,
+            strength: 0.7
+        )
+        XCTAssertGreaterThan(mapped, 1.0, "Extended-linear local tone mapping must preserve highlight information above SDR white.")
+        XCTAssertLessThan(mapped, 2.2, "Local tone mapping must compress the highlight shoulder.")
+        XCTAssertEqual(
+            AGNaturalProcessingEngine.localToneMappedLuminance(
+                sceneLuminance: 0.4,
+                localLuminance: 0.4,
+                strength: 0
+            ),
+            0.4,
+            accuracy: 0.0001
+        )
+    }
+
     func testProcessingIntensityProducesDistinctOutputLevels() throws {
         let input = makeGradientRGBA8()
         let p0 = natural.process(input, mode: .pure, processingIntensity: 0, dynamicRangeLevel: .off)

@@ -95,6 +95,8 @@ public struct AGBayerRAWBuffer: Sendable {
 public struct AGBayerRAWCalibration: Sendable, Equatable {
     public var blackLevel: Float
     public var whiteLevel: Float
+    public var blackLevelByColor: SIMD3<Float>
+    public var whiteLevelByColor: SIMD3<Float>
     public var whiteBalanceGains: SIMD3<Float>
     /// Row-major camera-linear RGB to extended-linear Display P3 matrix.
     public var cameraToDisplayP3: [Float]
@@ -103,12 +105,24 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
     public init(
         blackLevel: Float = 0,
         whiteLevel: Float = 16_383,
+        blackLevelByColor: SIMD3<Float>? = nil,
+        whiteLevelByColor: SIMD3<Float>? = nil,
         whiteBalanceGains: SIMD3<Float> = SIMD3<Float>(1, 1, 1),
         cameraToDisplayP3: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1],
         hasDNGColourCalibration: Bool = false
     ) {
-        self.blackLevel = blackLevel.isFinite ? max(0, blackLevel) : 0
-        self.whiteLevel = whiteLevel.isFinite ? min(16_383, max(1, whiteLevel)) : 16_383
+        let safeBlack = blackLevel.isFinite ? max(0, blackLevel) : 0
+        let safeWhite = whiteLevel.isFinite ? min(16_383, max(1, whiteLevel)) : 16_383
+        self.blackLevelByColor = Self.sanitizeLevels(
+            blackLevelByColor ?? SIMD3<Float>(repeating: safeBlack),
+            fallback: safeBlack
+        )
+        self.whiteLevelByColor = Self.sanitizeLevels(
+            whiteLevelByColor ?? SIMD3<Float>(repeating: safeWhite),
+            fallback: safeWhite
+        )
+        self.blackLevel = (self.blackLevelByColor.x + self.blackLevelByColor.y + self.blackLevelByColor.z) / 3
+        self.whiteLevel = (self.whiteLevelByColor.x + self.whiteLevelByColor.y + self.whiteLevelByColor.z) / 3
         self.whiteBalanceGains = SIMD3<Float>(
             whiteBalanceGains.x.isFinite ? min(max(whiteBalanceGains.x, 0.25), 8) : 1,
             whiteBalanceGains.y.isFinite ? min(max(whiteBalanceGains.y, 0.25), 8) : 1,
@@ -120,7 +134,48 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         self.hasDNGColourCalibration = hasDNGColourCalibration
     }
 
-    public static func read(from dngData: Data?) -> AGBayerRAWCalibration {
+    private static func sanitizeLevels(_ values: SIMD3<Float>, fallback: Float) -> SIMD3<Float> {
+        func safe(_ value: Float) -> Float {
+            value.isFinite ? min(max(value, 0), 16_383) : fallback
+        }
+        return SIMD3<Float>(safe(values.x), safe(values.y), safe(values.z))
+    }
+
+    /// Groups a 2×2 DNG repeating level array into red, average-green, and blue channels.
+    /// A single scalar is expanded uniformly. Unknown short arrays use their first valid value.
+    public static func channelLevels(
+        from values: [Float],
+        pattern: AGBayerCFAPattern,
+        fallback: Float
+    ) -> SIMD3<Float> {
+        guard !values.isEmpty else { return SIMD3<Float>(repeating: fallback) }
+        guard values.count >= 4 else {
+            let value = values[0].isFinite ? values[0] : fallback
+            return SIMD3<Float>(repeating: value)
+        }
+
+        var sums = SIMD3<Float>(repeating: 0)
+        var counts = SIMD3<Float>(repeating: 0)
+        let positions = [(0, 0), (1, 0), (0, 1), (1, 1)]
+        for index in 0..<4 {
+            let value = values[index].isFinite ? values[index] : fallback
+            switch pattern.colour(atX: positions[index].0, y: positions[index].1) {
+            case 0: sums.x += value; counts.x += 1
+            case 1: sums.y += value; counts.y += 1
+            default: sums.z += value; counts.z += 1
+            }
+        }
+        return SIMD3<Float>(
+            counts.x > 0 ? sums.x / counts.x : fallback,
+            counts.y > 0 ? sums.y / counts.y : fallback,
+            counts.z > 0 ? sums.z / counts.z : fallback
+        )
+    }
+
+    public static func read(
+        from dngData: Data?,
+        cfaPattern: AGBayerCFAPattern = .rggb
+    ) -> AGBayerRAWCalibration {
         guard let dngData,
               let source = CGImageSourceCreateWithData(dngData as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else {
@@ -142,10 +197,23 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         let blackValues = numbers(kCGImagePropertyDNGBlackLevel)
         let whiteValues = numbers(kCGImagePropertyDNGWhiteLevel)
         let neutral = numbers(kCGImagePropertyDNGAsShotNeutral)
-        let colorMatrix = numbers(kCGImagePropertyDNGColorMatrix1)
+        let colorMatrix1 = numbers(kCGImagePropertyDNGColorMatrix1)
+        let colorMatrix2 = numbers(kCGImagePropertyDNGColorMatrix2)
+        let illuminant1 = numbers(kCGImagePropertyDNGCalibrationIlluminant1).first ?? 0
+        let illuminant2 = numbers(kCGImagePropertyDNGCalibrationIlluminant2).first ?? 0
 
-        let black = blackValues.isEmpty ? 0 : blackValues.reduce(0, +) / Float(blackValues.count)
-        let white = whiteValues.first ?? 16_383
+        let blackByColor = channelLevels(from: blackValues, pattern: cfaPattern, fallback: 0)
+        let whiteByColor = channelLevels(from: whiteValues, pattern: cfaPattern, fallback: 16_383)
+        let black = (blackByColor.x + blackByColor.y + blackByColor.z) / 3
+        let white = (whiteByColor.x + whiteByColor.y + whiteByColor.z) / 3
+        let colorMatrix = preferredColorMatrix(
+            matrix1: colorMatrix1,
+            illuminant1: illuminant1,
+            matrix2: colorMatrix2,
+            illuminant2: illuminant2,
+            asShotNeutral: neutral
+        )
+
         var gains = SIMD3<Float>(1, 1, 1)
         if neutral.count >= 3,
            neutral[0] > 0, neutral[1] > 0, neutral[2] > 0 {
@@ -158,7 +226,7 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         var calibrated = false
         if colorMatrix.count >= 9,
            let cameraToXYZ = invert3x3(Array(colorMatrix.prefix(9))) {
-            // DNG ColorMatrix1 maps XYZ D50 to camera-native RGB. Invert it, adapt
+            // DNG ColorMatrix maps XYZ D50 to camera-native RGB. Invert it, adapt
             // XYZ D50 to D65, then convert XYZ D65 to linear Display P3.
             let d50ToD65: [Float] = [
                 0.9555766, -0.0230393, 0.0631636,
@@ -177,10 +245,77 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
         return AGBayerRAWCalibration(
             blackLevel: black,
             whiteLevel: white,
+            blackLevelByColor: blackByColor,
+            whiteLevelByColor: whiteByColor,
             whiteBalanceGains: gains,
             cameraToDisplayP3: calibrated ? cameraToP3 : [1, 0, 0, 0, 1, 0, 0, 0, 1],
             hasDNGColourCalibration: calibrated
         )
+    }
+
+    private static func preferredColorMatrix(
+        matrix1: [Float],
+        illuminant1: Float,
+        matrix2: [Float],
+        illuminant2: Float,
+        asShotNeutral: [Float]
+    ) -> [Float] {
+        let valid1 = matrix1.count >= 9 ? Array(matrix1.prefix(9)) : nil
+        let valid2 = matrix2.count >= 9 ? Array(matrix2.prefix(9)) : nil
+        guard let valid1 else { return valid2 ?? [] }
+        guard let valid2,
+              let estimatedTemperature = whitePointTemperature(matrix: valid1, asShotNeutral: asShotNeutral),
+              let temp1 = nominalIlluminantTemperature(illuminant1),
+              let temp2 = nominalIlluminantTemperature(illuminant2) else {
+            return valid1
+        }
+        let error1 = abs(log(max(estimatedTemperature, 1) / temp1))
+        let error2 = abs(log(max(estimatedTemperature, 1) / temp2))
+        return error2 < error1 ? valid2 : valid1
+    }
+
+    private static func nominalIlluminantTemperature(_ code: Float) -> Float? {
+        switch Int(code.rounded()) {
+        case 1, 4, 9: return 5_500
+        case 2, 14: return 4_150
+        case 3, 17: return 2_856
+        case 10: return 6_500
+        case 11: return 7_500
+        case 12: return 5_700
+        case 13: return 5_000
+        case 15: return 3_500
+        case 18: return 4_874
+        case 19: return 6_774
+        case 20: return 5_503
+        case 21: return 6_504
+        case 22: return 7_504
+        case 23: return 5_003
+        case 24: return 3_200
+        default: return nil
+        }
+    }
+
+    private static func whitePointTemperature(matrix: [Float], asShotNeutral: [Float]) -> Float? {
+        guard matrix.count == 9, asShotNeutral.count >= 3,
+              asShotNeutral.prefix(3).allSatisfy({ $0.isFinite && $0 > 0 }),
+              let inverse = invert3x3(matrix) else {
+            return nil
+        }
+        let xyz = [
+            inverse[0] * asShotNeutral[0] + inverse[1] * asShotNeutral[1] + inverse[2] * asShotNeutral[2],
+            inverse[3] * asShotNeutral[0] + inverse[4] * asShotNeutral[1] + inverse[5] * asShotNeutral[2],
+            inverse[6] * asShotNeutral[0] + inverse[7] * asShotNeutral[1] + inverse[8] * asShotNeutral[2]
+        ]
+        let sum = xyz.reduce(0, +)
+        guard sum.isFinite, sum > 0 else { return nil }
+        let x = xyz[0] / sum
+        let y = xyz[1] / sum
+        let denominator = 0.1858 - y
+        guard denominator.isFinite, abs(denominator) > 1e-5 else { return nil }
+        let n = (x - 0.3320) / denominator
+        let temperature = -449 * n * n * n + 3_525 * n * n - 6_823.3 * n + 5_520.33
+        guard temperature.isFinite, temperature >= 1_500, temperature <= 25_000 else { return nil }
+        return temperature
     }
 
     private static func invert3x3(_ m: [Float]) -> [Float]? {

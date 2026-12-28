@@ -530,6 +530,12 @@ struct AGPhotonBayerMergeParams {
     uint referenceIndex;
     float blackLevel;
     float whiteLevel;
+    float blackLevelRed;
+    float blackLevelGreen;
+    float blackLevelBlue;
+    float whiteLevelRed;
+    float whiteLevelGreen;
+    float whiteLevelBlue;
     float ghostThreshold;
 };
 
@@ -586,6 +592,25 @@ static inline float agPhotonRawAt(
     return float(source[wordIndex] & 0x3FFFu);
 }
 
+static inline uint agPhotonMergeCFAColour(int x, int y, uint pattern) {
+    uint px = uint(x & 1);
+    uint py = uint(y & 1);
+    if (pattern == 0u) {
+        if (py == 0u) return px == 0u ? 0u : 1u;
+        return px == 0u ? 1u : 2u;
+    }
+    if (pattern == 1u) {
+        if (py == 0u) return px == 0u ? 2u : 1u;
+        return px == 0u ? 1u : 0u;
+    }
+    if (pattern == 2u) {
+        if (py == 0u) return px == 0u ? 1u : 0u;
+        return px == 0u ? 2u : 1u;
+    }
+    if (py == 0u) return px == 0u ? 1u : 2u;
+    return px == 0u ? 0u : 1u;
+}
+
 static inline float agPhotonFrameAt(
     uint index,
     int x,
@@ -608,8 +633,11 @@ static inline float agPhotonFrameAt(
         case 3: raw = agPhotonRawAt(f3, rowBytes, sx, sy, p); break;
         default: raw = agPhotonRawAt(f4, rowBytes, sx, sy, p); break;
     }
-    float denominator = max(p.whiteLevel - p.blackLevel, 1.0f);
-    return clamp((raw - p.blackLevel) / denominator, 0.0f, 1.0f);
+    uint colour = agPhotonMergeCFAColour(sx, sy, p.cfaPattern);
+    float black = colour == 0u ? p.blackLevelRed : (colour == 1u ? p.blackLevelGreen : p.blackLevelBlue);
+    float white = colour == 0u ? p.whiteLevelRed : (colour == 1u ? p.whiteLevelGreen : p.whiteLevelBlue);
+    float denominator = max(white - black, 1.0f);
+    return clamp((raw - black) / denominator, 0.0f, 1.0f);
 }
 
 kernel void agPhotonBayerMerge(
@@ -734,30 +762,46 @@ kernel void agPhotonBayerDemosaic(
     float upperRight = agPhotonBayerRead(bayer, x + 1, y - 1);
     float lowerLeft = agPhotonBayerRead(bayer, x - 1, y + 1);
     float lowerRight = agPhotonBayerRead(bayer, x + 1, y + 1);
+    float farLeft = agPhotonBayerRead(bayer, x - 2, y);
+    float farRight = agPhotonBayerRead(bayer, x + 2, y);
+    float farUp = agPhotonBayerRead(bayer, x, y - 2);
+    float farDown = agPhotonBayerRead(bayer, x, y + 2);
 
     uint site = agPhotonCFAColour(x, y, p.cfaPattern);
     float red = center;
     float green = center;
     float blue = center;
 
-    if (site == 0u) { // Red photosite
-        green = 0.25f * (left + right + up + down);
-        blue = 0.25f * (upperLeft + upperRight + lowerLeft + lowerRight);
-    } else if (site == 2u) { // Blue photosite
-        blue = center;
-        green = 0.25f * (left + right + up + down);
-        red = 0.25f * (upperLeft + upperRight + lowerLeft + lowerRight);
-    } else { // Green photosite
+    if (site == 0u || site == 2u) {
+        // Hamilton-Adams edge-directed green interpolation at red/blue photosites.
+        float greenHorizontal = 0.5f * (left + right) + 0.25f * (2.0f * center - farLeft - farRight);
+        float greenVertical = 0.5f * (up + down) + 0.25f * (2.0f * center - farUp - farDown);
+        float gradientHorizontal = abs(left - right) + abs(2.0f * center - farLeft - farRight);
+        float gradientVertical = abs(up - down) + abs(2.0f * center - farUp - farDown);
+        green = gradientHorizontal < gradientVertical
+            ? greenHorizontal
+            : (gradientVertical < gradientHorizontal
+                ? greenVertical
+                : 0.5f * (greenHorizontal + greenVertical));
+        if (site == 0u) {
+            red = center;
+            blue = 0.25f * (upperLeft + upperRight + lowerLeft + lowerRight);
+        } else {
+            blue = center;
+            red = 0.25f * (upperLeft + upperRight + lowerLeft + lowerRight);
+        }
+    } else {
+        // Edge-aware color-difference interpolation at green photosites.
         green = center;
         bool redIsHorizontal =
             agPhotonCFAColour(x - 1, y, p.cfaPattern) == 0u ||
             agPhotonCFAColour(x + 1, y, p.cfaPattern) == 0u;
         if (redIsHorizontal) {
-            red = 0.5f * (left + right);
-            blue = 0.5f * (up + down);
+            red = 0.5f * (left + right) + 0.25f * (2.0f * center - farLeft - farRight);
+            blue = 0.5f * (up + down) + 0.25f * (2.0f * center - farUp - farDown);
         } else {
-            red = 0.5f * (up + down);
-            blue = 0.5f * (left + right);
+            red = 0.5f * (up + down) + 0.25f * (2.0f * center - farUp - farDown);
+            blue = 0.5f * (left + right) + 0.25f * (2.0f * center - farLeft - farRight);
         }
     }
 
