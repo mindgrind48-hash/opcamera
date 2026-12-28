@@ -608,6 +608,13 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     }
 
     private func selectHighestResolutionPhotoFormatLocked(for device: AVCaptureDevice) {
+        // Keep `.photo` preset untouched on physical rear cameras when depth is OFF.
+        // Setting `device.activeFormat` silently switches `sessionPreset` to `.inputPriority`,
+        // which hides genuine 14-bit Bayer RAW formats on iOS 26/27.
+        if device.position == .back && !activeDepthEnabled {
+            session.sessionPreset = .photo
+            return
+        }
         let depthFormats = device.formats.filter { !$0.supportedDepthDataFormats.isEmpty }
         let candidates = activeDepthEnabled && !depthFormats.isEmpty ? depthFormats : device.formats
         var bestFormat: AVCaptureDevice.Format?
@@ -1141,6 +1148,54 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 Task { @MainActor [weak self] in self?.exposureBias = clamped }
             } catch {
                 AGLogger.camera.error("EV bias error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Sets `exposureTargetBias` on `sessionQueue`, waits for hardware confirmation (with timeout),
+    /// and returns the prior bias so Night Sight can boost exposure on iOS 27 TrueDepth front cameras
+    /// where `setExposureModeCustom` is ignored, then restore cleanly.
+    public func setExposureBiasAndWait(_ ev: Float) async -> Float {
+        let fallbackPrevious = exposureBias
+        return await withCheckedContinuation { (cont: CheckedContinuation<Float, Never>) in
+            final class BiasGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var finished = false
+                private let cont: CheckedContinuation<Float, Never>
+                init(_ cont: CheckedContinuation<Float, Never>) { self.cont = cont }
+                func complete(_ value: Float) {
+                    lock.lock()
+                    guard !finished else {
+                        lock.unlock()
+                        return
+                    }
+                    finished = true
+                    lock.unlock()
+                    cont.resume(returning: value)
+                }
+            }
+            let gate = BiasGate(cont)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.75) {
+                gate.complete(fallbackPrevious)
+            }
+            sessionQueue.async { [weak self] in
+                guard let self, let device = self.currentDevice else {
+                    gate.complete(fallbackPrevious)
+                    return
+                }
+                let previousBias = device.exposureTargetBias
+                let clamped = AGMath.clamp(ev, min: device.minExposureTargetBias, max: device.maxExposureTargetBias)
+                do {
+                    try device.lockForConfiguration()
+                    device.setExposureTargetBias(clamped) { _ in
+                        Task { @MainActor [weak self] in self?.exposureBias = clamped }
+                        gate.complete(previousBias)
+                    }
+                    device.unlockForConfiguration()
+                } catch {
+                    AGLogger.camera.error("Night Sight EV bias error: \(error.localizedDescription)")
+                    gate.complete(previousBias)
+                }
             }
         }
     }

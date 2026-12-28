@@ -622,8 +622,18 @@ static inline float agPhotonFrameAt(
     device const ushort *f3,
     device const ushort *f4
 ) {
-    int sx = clamp(x + agPhotonShiftX(index, p), 0, int(p.width) - 1);
-    int sy = clamp(y + agPhotonShiftY(index, p), 0, int(p.height) - 1);
+    int rawShiftX = agPhotonShiftX(index, p);
+    int rawShiftY = agPhotonShiftY(index, p);
+    int evenShiftX = rawShiftX - (rawShiftX & 1);
+    int evenShiftY = rawShiftY - (rawShiftY & 1);
+    int parityX = x & 1;
+    int parityY = y & 1;
+    int maxX = ((int(p.width) - 1) & ~1) | parityX;
+    if (maxX >= int(p.width)) maxX -= 2;
+    int maxY = ((int(p.height) - 1) & ~1) | parityY;
+    if (maxY >= int(p.height)) maxY -= 2;
+    int sx = clamp(x + evenShiftX, parityX, max(parityX, maxX));
+    int sy = clamp(y + evenShiftY, parityY, max(parityY, maxY));
     uint rowBytes = agPhotonRowBytes(index, p);
     float raw = 0.0f;
     switch (index) {
@@ -666,8 +676,8 @@ kernel void agPhotonBayerMerge(
         float radiance = sensorValue * scale;
 
         // Reject samples near the black floor or saturation, where sensor information is weak.
-        float shadowConfidence = smoothstep(0.008f, 0.075f, sensorValue);
-        float highlightConfidence = 1.0f - smoothstep(0.88f, 0.995f, sensorValue);
+        float shadowConfidence = smoothstep(0.0008f, 0.035f, sensorValue);
+        float highlightConfidence = 1.0f - smoothstep(0.86f, 0.985f, sensorValue);
         float sensorConfidence = shadowConfidence * highlightConfidence;
 
         // Approximate shot-noise variance after exposure normalization. Longer exposures
@@ -699,7 +709,7 @@ struct AGPhotonBayerDemosaicParams {
     uint width;
     uint height;
     uint cfaPattern;
-    uint reserved;
+    float highlightCeiling;
     float whiteBalanceR;
     float whiteBalanceG;
     float whiteBalanceB;
@@ -805,11 +815,19 @@ kernel void agPhotonBayerDemosaic(
         }
     }
 
+    float rawPeak = max(red, max(green, blue));
     float3 cameraRGB = float3(
         max(red * p.whiteBalanceR, 0.0f),
         max(green * p.whiteBalanceG, 0.0f),
         max(blue * p.whiteBalanceB, 0.0f)
     );
+    if (p.highlightCeiling > 0.1f) {
+        float satBlend = smoothstep(p.highlightCeiling * 0.85f, p.highlightCeiling * 0.99f, rawPeak);
+        if (satBlend > 0.001f) {
+            float neutralHi = max(cameraRGB.g, min(cameraRGB.r, cameraRGB.b));
+            cameraRGB = mix(cameraRGB, float3(neutralHi), satBlend);
+        }
+    }
     float3 displayP3 = float3(
         p.matrix00 * cameraRGB.r + p.matrix01 * cameraRGB.g + p.matrix02 * cameraRGB.b,
         p.matrix10 * cameraRGB.r + p.matrix11 * cameraRGB.g + p.matrix12 * cameraRGB.b,
@@ -818,4 +836,119 @@ kernel void agPhotonBayerDemosaic(
     if (!all(isfinite(displayP3))) displayP3 = cameraRGB;
     displayP3 = max(displayP3, float3(0.0f));
     output.write(half4(half3(displayP3), half(1.0f)), gid);
+}
+
+
+// MARK: - 10. GCam Night Sight Adaptive Exposure Lift & Filmic Tone Compression
+
+struct IGNightSightParams {
+    float gain;
+    float shadowLift;
+    float highlightRoll;
+    float contrast;
+};
+
+kernel void igNightSightEnhance(
+    texture2d<float, access::read> inTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    constant IGNightSightParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+    float4 px = inTex.read(gid);
+    float3 c = max(px.rgb, float3(0.0f));
+
+    // Adaptive exposure lift in linear working space
+    c *= max(p.gain, 1.0f);
+
+    // Shadow-weighted recovery preserving true black floor
+    float lum = agLuma(c);
+    float shadowRegion = smoothstep(0.002f, 0.03f, lum) * pow(clamp(1.0f - clamp(lum, 0.0f, 1.0f), 0.0f, 1.0f), 1.65f);
+    c *= (1.0f + p.shadowLift * shadowRegion * 1.45f);
+
+    // Colour-preserving luminance filmic shoulder so night lights do not blow out
+    float boostedLum = max(agLuma(c), 1e-5f);
+    float acesLum = (boostedLum * (2.51f * boostedLum + 0.03f)) / (boostedLum * (2.43f * boostedLum + 0.59f) + 0.14f);
+    float mappedLum = mix(min(boostedLum, 1.0f), clamp(acesLum, 0.0f, 1.0f), clamp(p.highlightRoll, 0.0f, 1.0f));
+    c = max(c * (mappedLum / boostedLum), float3(0.0f));
+
+    // Subtle chroma & contrast polish
+    float outL = agLuma(c);
+    c = mix(float3(outL), c, 1.08f);
+    c = max(c - float3(0.004f), float3(0.0f)) * (1.0f + p.contrast * 0.25f);
+    outTex.write(float4(max(c, float3(0.0f)), px.a), gid);
+}
+
+// MARK: - 11. Halo-Free Guided Premultiplied Portrait Bokeh
+
+struct AGPortraitBokehParams {
+    float maxRadius;
+    float edgeFeather;
+    float refineStrength;
+    float reserved;
+};
+
+kernel void agPortraitPremultipliedBokeh(
+    texture2d<float, access::read> inTex [[texture(0)]],
+    texture2d<float, access::read> maskTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    constant AGPortraitBokehParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float4 center = inTex.read(gid);
+    float rawFg = clamp(maskTex.read(gid).r, 0.0f, 1.0f);
+
+    // Joint bilateral mask refinement guided by full-res merged RGB
+    float refinedFg = rawFg;
+    if (p.refineStrength > 0.01f && rawFg > 0.02f && rawFg < 0.98f) {
+        float mSum = 0.0f;
+        float wSum = 0.0f;
+        for (int dy = -2; dy <= 2; dy++) {
+            int sy = clamp(int(gid.y) + dy * 2, 0, int(h) - 1);
+            for (int dx = -2; dx <= 2; dx++) {
+                int sx = clamp(int(gid.x) + dx * 2, 0, int(w) - 1);
+                float3 sc = inTex.read(uint2(sx, sy)).rgb;
+                float sm = clamp(maskTex.read(uint2(sx, sy)).r, 0.0f, 1.0f);
+                float3 cd = sc - center.rgb;
+                float cw = exp(-dot(cd, cd) * 42.0f) * exp(-float(dx * dx + dy * dy) * 0.25f);
+                mSum += sm * cw;
+                wSum += cw;
+            }
+        }
+        refinedFg = mix(rawFg, mSum / max(wSum, 1e-5f), clamp(p.refineStrength, 0.0f, 1.0f));
+    }
+
+    float fgAlpha = smoothstep(0.18f, 0.86f, refinedFg);
+    if (fgAlpha >= 0.995f || p.maxRadius < 0.5f) {
+        outTex.write(center, gid);
+        return;
+    }
+
+    // Premultiplied Vogel-spiral disc bokeh: foreground samples carry zero weight in background blur
+    float3 bgSum = float3(0.0f);
+    float bgWeightSum = 0.0f;
+    const int tapCount = 32;
+    const float goldenAngle = 2.39996323f;
+    for (int i = 0; i < tapCount; i++) {
+        float rNorm = sqrt((float(i) + 0.5f) / float(tapCount));
+        float theta = float(i) * goldenAngle;
+        float radius = rNorm * p.maxRadius;
+        int sx = clamp(int(round(float(gid.x) + cos(theta) * radius)), 0, int(w) - 1);
+        int sy = clamp(int(round(float(gid.y) + sin(theta) * radius)), 0, int(h) - 1);
+        float sFg = clamp(maskTex.read(uint2(sx, sy)).r, 0.0f, 1.0f);
+        float sBg = 1.0f - smoothstep(0.12f, 0.65f, sFg);
+        float tapW = sBg * sBg;
+        if (tapW > 1e-4f) {
+            bgSum += inTex.read(uint2(sx, sy)).rgb * tapW;
+            bgWeightSum += tapW;
+        }
+    }
+
+    float3 blurredBg = (bgWeightSum > 0.01f) ? (bgSum / bgWeightSum) : center.rgb;
+    float3 finalRGB = mix(blurredBg, center.rgb, fgAlpha);
+    outTex.write(float4(finalRGB, center.a), gid);
 }

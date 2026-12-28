@@ -179,7 +179,7 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
             width: UInt32(width),
             height: UInt32(height),
             cfaPattern: first.pattern.rawValue,
-            reserved: 0,
+            highlightCeiling: (exposureScales.max() ?? 1.0) * 0.96,
             whiteBalanceR: calibration.whiteBalanceGains.x,
             whiteBalanceG: calibration.whiteBalanceGains.y,
             whiteBalanceB: calibration.whiteBalanceGains.z,
@@ -343,16 +343,12 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
                 var bestSamples = 0
                 var bestVariance: Float = 0
 
-                for dy in stride(
-                    from: -OPCameraTuningConfig.PhotonHDR.alignmentSearchRadius,
-                    through: OPCameraTuningConfig.PhotonHDR.alignmentSearchRadius,
-                    by: OPCameraTuningConfig.PhotonHDR.alignmentSearchStep
-                ) {
-                    for dx in stride(
-                        from: -OPCameraTuningConfig.PhotonHDR.alignmentSearchRadius,
-                        through: OPCameraTuningConfig.PhotonHDR.alignmentSearchRadius,
-                        by: OPCameraTuningConfig.PhotonHDR.alignmentSearchStep
-                    ) {
+                let evenRadius = max(2, (OPCameraTuningConfig.PhotonHDR.alignmentSearchRadius / 2) * 2)
+                let evenStep = max(2, (OPCameraTuningConfig.PhotonHDR.alignmentSearchStep / 2) * 2)
+                var zeroShiftError = Float.greatestFiniteMagnitude
+                var zeroShiftSamples = 0
+                for dy in stride(from: -evenRadius, through: evenRadius, by: evenStep) {
+                    for dx in stride(from: -evenRadius, through: evenRadius, by: evenStep) {
                         var error: Float = 0
                         var samples = 0
                         var refSum: Float = 0
@@ -392,6 +388,10 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
                             continue
                         }
                         let score = error / Float(samples)
+                        if dx == 0 && dy == 0 {
+                            zeroShiftError = score
+                            zeroShiftSamples = samples
+                        }
                         let mean = refSum / Float(samples)
                         let variance = max(0, refSquaredSum / Float(samples) - mean * mean)
                         if score < bestError {
@@ -406,15 +406,21 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
                     }
                 }
 
-                guard Self.isConfidentAlignment(
+                if Self.isConfidentAlignment(
                     bestMeanAbsoluteError: bestError,
                     secondBestMeanAbsoluteError: secondBestError,
                     sampleCount: bestSamples,
                     referenceVariance: bestVariance
-                ) else {
-                    return nil
+                ) {
+                    return (Int32(best.x & ~1), Int32(best.y & ~1))
                 }
-                return (Int32(best.x), Int32(best.y))
+                // Static low-light / low-texture scenes (e.g. Night Sight) can have low variance
+                // yet near-zero frame drift; preserve Bayer merge instead of aborting the burst.
+                if zeroShiftSamples >= OPCameraTuningConfig.PhotonHDR.alignmentMinimumSamples &&
+                   zeroShiftError <= 0.08 {
+                    return (0, 0)
+                }
+                return nil
             }
         }
     }
@@ -488,7 +494,7 @@ private struct AGPhotonBayerDemosaicParameters {
     var width: UInt32
     var height: UInt32
     var cfaPattern: UInt32
-    var reserved: UInt32
+    var highlightCeiling: Float
     var whiteBalanceR: Float
     var whiteBalanceG: Float
     var whiteBalanceB: Float

@@ -91,9 +91,15 @@ public final class AGPhotoEditorEngine: @unchecked Sendable {
         configuration: AGRenderConfiguration,
         geometry: AGCropGeometry,
         format: AGExportFormat,
-        quality: Double = 0.96
+        quality: Double = 0.96,
+        unlockStyles3: Bool = true
     ) -> Data? {
         let rendered = renderEdited(originalImage: originalImage, configuration: configuration, geometry: geometry)
+        if format == .heif && unlockStyles3 {
+            if let patched = try? IGStyles3Bridge().unlockStyles3FromImage(rendered, renderer: renderer, detectPeople: true) {
+                return patched.data
+            }
+        }
         guard let cg = renderer.renderToCGImage(rendered) else { return nil }
         let mutable = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(mutable, format.utType.identifier as CFString, 1, nil) else {

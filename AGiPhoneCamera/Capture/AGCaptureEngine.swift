@@ -135,11 +135,12 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         case .on: settings.flashMode = photoOutput.supportedFlashModes.contains(.on) ? .on : .off
         }
 
-        // Bug #1 fix: actually apply requested 12MP / 24MP / 48MP resolution to `settings.maxPhotoDimensions`!
+        // Clamp genuine Bayer RAW to 12MP (Quad-Bayer 48MP sensors only expose 12MP native Bayer RAW).
+        let effectiveResolution: AGResolutionPreference = (resolvedFormat == .bayerRAW) ? .standard12MP : resolution
         let ceiling = photoOutput.maxPhotoDimensions
         if let targetDims = AGCapabilityManager.bestPhotoDimensions(
             from: supportedDimensions,
-            preference: resolution,
+            preference: effectiveResolution,
             outputCeiling: ceiling
         ) {
             settings.maxPhotoDimensions = targetDims
@@ -279,11 +280,12 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
             processedFormat: processedFmt,
             bracketedSettings: bracketSettings
         )
-        // Bug #4 fix: apply requested 12/24/48MP resolution to exposure brackets too!
+        // Genuine Bayer RAW brackets are hardware-limited to 12MP on 48MP Quad-Bayer sensors.
+        let effectiveBracketRes: AGResolutionPreference = (rawType != nil) ? .standard12MP : resolution
         let ceiling = photoOutput.maxPhotoDimensions
         if let targetDims = AGCapabilityManager.bestPhotoDimensions(
             from: supportedDimensions,
-            preference: resolution,
+            preference: effectiveBracketRes,
             outputCeiling: ceiling
         ) {
             settings.maxPhotoDimensions = targetDims
@@ -324,6 +326,49 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
             watchdog.cancel()
             lifecycle.cancel()
         }
+    }
+
+    /// Captures a multi-frame Night Sight burst (Bayer RAW bracket when supported on back cameras,
+    /// processed bracket or rapid sequential burst fallback when hardware brackets are unavailable).
+    public func captureNightSightBurst(
+        preferRAW: Bool,
+        supportedDimensions: [CMVideoDimensions] = []
+    ) async throws -> [AGCapturedFrameData] {
+        let maxBracket = photoOutput.maxBracketedCapturePhotoCount
+        let hasBayer = preferRAW && photoOutput.availableRawPhotoPixelFormatTypes.contains {
+            AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+        }
+        if maxBracket >= 3 {
+            do {
+                let batchA = try await captureExposureBracket(
+                    frameCount: 3,
+                    spreadEV: hasBayer ? 1.2 : 1.0,
+                    preferRAW: hasBayer,
+                    resolution: .standard12MP,
+                    supportedDimensions: supportedDimensions
+                )
+                return batchA
+            } catch {
+                AGLogger.hdr.warning("Night Sight hardware bracket unavailable (\(error.localizedDescription)); using rapid sequential burst.")
+            }
+        }
+        var frames: [AGCapturedFrameData] = []
+        let targetFormat: AGCaptureFormat = hasBayer ? .bayerRAW : .heif
+        for _ in 0..<4 {
+            try Task.checkCancellation()
+            let frame = try await capturePhoto(
+                format: targetFormat,
+                resolution: .standard12MP,
+                flashMode: .off,
+                livePhoto: false,
+                zeroShutterLag: true,
+                enableDepth: false,
+                embedSemanticMattes: false,
+                supportedDimensions: supportedDimensions
+            )
+            frames.append(frame)
+        }
+        return frames
     }
 
     /// Pure focus-bracket execution engine (unit-testable without real camera hardware).

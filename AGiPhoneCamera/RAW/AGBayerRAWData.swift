@@ -194,15 +194,16 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
             return []
         }
 
-        let blackValues = numbers(kCGImagePropertyDNGBlackLevel)
-        let whiteValues = numbers(kCGImagePropertyDNGWhiteLevel)
-        let neutral = numbers(kCGImagePropertyDNGAsShotNeutral)
-        let colorMatrix1 = numbers(kCGImagePropertyDNGColorMatrix1)
-        let colorMatrix2 = numbers(kCGImagePropertyDNGColorMatrix2)
-        let forwardMatrix1 = numbers(kCGImagePropertyDNGForwardMatrix1)
-        let forwardMatrix2 = numbers(kCGImagePropertyDNGForwardMatrix2)
-        let illuminant1 = numbers(kCGImagePropertyDNGCalibrationIlluminant1).first ?? 0
-        let illuminant2 = numbers(kCGImagePropertyDNGCalibrationIlluminant2).first ?? 0
+        let subIFD = Self.parseDNGSubIFDTags(from: dngData)
+        let blackValues = !numbers(kCGImagePropertyDNGBlackLevel).isEmpty ? numbers(kCGImagePropertyDNGBlackLevel) : subIFD.blackLevel
+        let whiteValues = !numbers(kCGImagePropertyDNGWhiteLevel).isEmpty ? numbers(kCGImagePropertyDNGWhiteLevel) : subIFD.whiteLevel
+        let neutral = !numbers(kCGImagePropertyDNGAsShotNeutral).isEmpty ? numbers(kCGImagePropertyDNGAsShotNeutral) : subIFD.asShotNeutral
+        let colorMatrix1 = !numbers(kCGImagePropertyDNGColorMatrix1).isEmpty ? numbers(kCGImagePropertyDNGColorMatrix1) : subIFD.colorMatrix1
+        let colorMatrix2 = !numbers(kCGImagePropertyDNGColorMatrix2).isEmpty ? numbers(kCGImagePropertyDNGColorMatrix2) : subIFD.colorMatrix2
+        let forwardMatrix1 = !numbers(kCGImagePropertyDNGForwardMatrix1).isEmpty ? numbers(kCGImagePropertyDNGForwardMatrix1) : subIFD.forwardMatrix1
+        let forwardMatrix2 = !numbers(kCGImagePropertyDNGForwardMatrix2).isEmpty ? numbers(kCGImagePropertyDNGForwardMatrix2) : subIFD.forwardMatrix2
+        let illuminant1 = numbers(kCGImagePropertyDNGCalibrationIlluminant1).first ?? subIFD.illuminant1 ?? 0
+        let illuminant2 = numbers(kCGImagePropertyDNGCalibrationIlluminant2).first ?? subIFD.illuminant2 ?? 0
 
         let blackByColor = channelLevels(from: blackValues, pattern: cfaPattern, fallback: 0)
         let whiteByColor = channelLevels(from: whiteValues, pattern: cfaPattern, fallback: 16_383)
@@ -240,10 +241,13 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
             // DNG ForwardMatrix maps white-balanced camera RGB directly to XYZ D50.
             cameraToXYZD50 = Array(forwardMatrix.prefix(9))
         } else {
-            // DNG ColorMatrix maps XYZ D50 to camera-native RGB; invert as fallback.
-            cameraToXYZD50 = colorMatrix.count >= 9
-                ? invert3x3(Array(colorMatrix.prefix(9)))
-                : nil
+            // DNG ColorMatrix maps XYZ D50 to camera-native RGB; invert and normalize rows so
+            // white-balanced [1, 1, 1] maps to exact D50 white [0.96422, 1.0, 0.82521] (zero pink cast).
+            if colorMatrix.count >= 9, let inv = invert3x3(Array(colorMatrix.prefix(9))) {
+                cameraToXYZD50 = Self.normalizeRowsToD50White(inv)
+            } else {
+                cameraToXYZD50 = nil
+            }
         }
 
         if let cameraToXYZ = cameraToXYZD50 {
@@ -361,6 +365,176 @@ public struct AGBayerRAWCalibration: Sendable, Equatable {
             (f * g - d * i) * s, (a * i - c * g) * s, (c * d - a * f) * s,
             (d * h - e * g) * s, (b * g - a * h) * s, (a * e - b * d) * s
         ]
+    }
+
+    private static func normalizeRowsToD50White(_ m: [Float]) -> [Float] {
+        guard m.count == 9 else { return m }
+        let d50: [Float] = [0.96422, 1.00000, 0.82521]
+        var out = m
+        for row in 0..<3 {
+            let sum = m[row * 3] + m[row * 3 + 1] + m[row * 3 + 2]
+            guard sum.isFinite, abs(sum) > 1e-5 else { return m }
+            let scale = d50[row] / sum
+            out[row * 3] *= scale
+            out[row * 3 + 1] *= scale
+            out[row * 3 + 2] *= scale
+        }
+        return out
+    }
+
+    private struct DNGSubIFDTags {
+        var blackLevel: [Float] = []
+        var whiteLevel: [Float] = []
+        var asShotNeutral: [Float] = []
+        var colorMatrix1: [Float] = []
+        var colorMatrix2: [Float] = []
+        var forwardMatrix1: [Float] = []
+        var forwardMatrix2: [Float] = []
+        var illuminant1: Float? = nil
+        var illuminant2: Float? = nil
+    }
+
+    /// Walks TIFF IFD0 and SubIFDs (tag 0x014A) directly so iPhone DNG BlackLevel (0xC61A)
+    /// and WhiteLevel (0xC61D) are never missed when ImageIO omits SubIFD tags.
+    private static func parseDNGSubIFDTags(from data: Data) -> DNGSubIFDTags {
+        var result = DNGSubIFDTags()
+        guard data.count >= 8 else { return result }
+        let littleEndian: Bool
+        if data[0] == 0x49 && data[1] == 0x49 {
+            littleEndian = true
+        } else if data[0] == 0x4D && data[1] == 0x4D {
+            littleEndian = false
+        } else {
+            return result
+        }
+
+        func u16(_ offset: Int) -> UInt16? {
+            guard offset >= 0, offset + 2 <= data.count else { return nil }
+            let b0 = UInt16(data[offset]), b1 = UInt16(data[offset + 1])
+            return littleEndian ? (b0 | (b1 << 8)) : ((b0 << 8) | b1)
+        }
+        func u32(_ offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            let b0 = UInt32(data[offset]), b1 = UInt32(data[offset + 1])
+            let b2 = UInt32(data[offset + 2]), b3 = UInt32(data[offset + 3])
+            return littleEndian
+                ? (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+                : ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+        }
+        func readFloats(type: UInt16, count: Int, valueFieldOffset: Int) -> [Float] {
+            guard count > 0, count <= 16 else { return [] }
+            let unitSize: Int
+            switch type {
+            case 3: unitSize = 2       // SHORT
+            case 4, 13: unitSize = 4   // LONG / IFD
+            case 5, 10: unitSize = 8   // RATIONAL / SRATIONAL
+            case 11: unitSize = 4      // FLOAT
+            case 12: unitSize = 8      // DOUBLE
+            default: return []
+            }
+            let totalBytes = count * unitSize
+            let baseOffset: Int
+            if totalBytes <= 4 {
+                baseOffset = valueFieldOffset
+            } else {
+                guard let ptr = u32(valueFieldOffset) else { return [] }
+                baseOffset = Int(ptr)
+            }
+            guard baseOffset >= 0, baseOffset + totalBytes <= data.count else { return [] }
+            var vals: [Float] = []
+            vals.reserveCapacity(count)
+            for i in 0..<count {
+                let off = baseOffset + i * unitSize
+                switch type {
+                case 3:
+                    if let v = u16(off) { vals.append(Float(v)) }
+                case 4, 13:
+                    if let v = u32(off) { vals.append(Float(v)) }
+                case 5:
+                    if let n = u32(off), let d = u32(off + 4), d != 0 {
+                        vals.append(Float(Double(n) / Double(d)))
+                    }
+                case 10:
+                    if let n = u32(off), let d = u32(off + 4) {
+                        let sn = Int32(bitPattern: n), sd = Int32(bitPattern: d)
+                        if sd != 0 { vals.append(Float(Double(sn) / Double(sd))) }
+                    }
+                case 11:
+                    if let bits = u32(off) { vals.append(Float(bitPattern: bits)) }
+                case 12:
+                    if let hi = u32(off), let lo = u32(off + 4) {
+                        let bits = littleEndian
+                            ? (UInt64(hi) | (UInt64(lo) << 32))
+                            : ((UInt64(hi) << 32) | UInt64(lo))
+                        vals.append(Float(Double(bitPattern: bits)))
+                    }
+                default:
+                    break
+                }
+            }
+            return vals
+        }
+
+        guard let firstIFD = u32(4) else { return result }
+        var queue: [Int] = [Int(firstIFD)]
+        var visited: Set<Int> = []
+        var steps = 0
+        while let ifdOffset = queue.first, steps < 16 {
+            queue.removeFirst()
+            steps += 1
+            guard !visited.contains(ifdOffset),
+                  let entryCount = u16(ifdOffset) else { continue }
+            visited.insert(ifdOffset)
+            let count = min(Int(entryCount), 256)
+            for idx in 0..<count {
+                let entryOff = ifdOffset + 2 + idx * 12
+                guard let tag = u16(entryOff),
+                      let type = u16(entryOff + 2),
+                      let valCount = u32(entryOff + 4) else { break }
+                let valOff = entryOff + 8
+                switch tag {
+                case 0x014A: // SubIFDs
+                    let offsets = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    for o in offsets {
+                        let io = Int(o)
+                        if io > 0 && io < data.count && !visited.contains(io) { queue.append(io) }
+                    }
+                case 0xC61A: // BlackLevel
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if !v.isEmpty { result.blackLevel = v }
+                case 0xC61D: // WhiteLevel
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if !v.isEmpty { result.whiteLevel = v }
+                case 0xC628: // AsShotNeutral
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if v.count >= 3 && result.asShotNeutral.isEmpty { result.asShotNeutral = v }
+                case 0xC621: // ColorMatrix1
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if v.count >= 9 && result.colorMatrix1.isEmpty { result.colorMatrix1 = v }
+                case 0xC622: // ColorMatrix2
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if v.count >= 9 && result.colorMatrix2.isEmpty { result.colorMatrix2 = v }
+                case 0xC714: // ForwardMatrix1
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if v.count >= 9 && result.forwardMatrix1.isEmpty { result.forwardMatrix1 = v }
+                case 0xC715: // ForwardMatrix2
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if v.count >= 9 && result.forwardMatrix2.isEmpty { result.forwardMatrix2 = v }
+                case 0xC65A: // CalibrationIlluminant1
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if let f = v.first, result.illuminant1 == nil { result.illuminant1 = f }
+                case 0xC65B: // CalibrationIlluminant2
+                    let v = readFloats(type: type, count: Int(valCount), valueFieldOffset: valOff)
+                    if let f = v.first, result.illuminant2 == nil { result.illuminant2 = f }
+                default:
+                    break
+                }
+            }
+            if let nextIFD = u32(ifdOffset + 2 + Int(entryCount) * 12), nextIFD > 0, Int(nextIFD) < data.count {
+                queue.append(Int(nextIFD))
+            }
+        }
+        return result
     }
 
     private static func multiply3x3(_ a: [Float], _ b: [Float]) -> [Float] {

@@ -22,6 +22,8 @@ public final class AGMetalRenderer: @unchecked Sendable {
     private var hdrNormalizePipeline: MTLComputePipelineState?
     private var chromaDenoisePipeline: MTLComputePipelineState?
     private var actionPanPipeline: MTLComputePipelineState?
+    private var nightSightPipeline: MTLComputePipelineState?
+    private var portraitBokehPipeline: MTLComputePipelineState?
 
     public init() {
         let mtl = MTLCreateSystemDefaultDevice()
@@ -68,6 +70,8 @@ public final class AGMetalRenderer: @unchecked Sendable {
         hdrNormalizePipeline = makePipeline(library: library, name: "igGCamHDRNormalize")
         chromaDenoisePipeline = makePipeline(library: library, name: "igChromaDenoise")
         actionPanPipeline = makePipeline(library: library, name: "igActionPanBlur")
+        nightSightPipeline = makePipeline(library: library, name: "igNightSightEnhance")
+        portraitBokehPipeline = makePipeline(library: library, name: "agPortraitPremultipliedBokeh")
     }
 
     private func makePipeline(library: MTLLibrary, name: String) -> MTLComputePipelineState? {
@@ -488,6 +492,133 @@ public final class AGMetalRenderer: @unchecked Sendable {
         cmd.commit()
         cmd.waitUntilCompleted()
         return CIImage(mtlTexture: outTex, options: [.colorSpace: workingColourSpace])
+    }
+
+    /// Measures fast downsampled mean display luminance (0...1) for adaptive Night Sight gain.
+    public func measureMeanLuminance(_ image: CIImage) -> Float {
+        let ext = image.extent
+        let maxEdge = max(ext.width, ext.height)
+        guard maxEdge > 0 else { return 0.25 }
+        let scale = min(1.0, 128.0 / maxEdge)
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let buf = renderToRGBA8(small) else { return 0.25 }
+        let count = buf.width * buf.height
+        guard count > 0 else { return 0.25 }
+        var sum = 0.0
+        let step = max(1, count / 1024)
+        var samples = 0
+        var idx = 0
+        while idx < count {
+            let off = idx * 4
+            let r = Double(buf.bytes[off]) / 255.0
+            let g = Double(buf.bytes[off + 1]) / 255.0
+            let b = Double(buf.bytes[off + 2]) / 255.0
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+            samples += 1
+            idx += step
+        }
+        return samples > 0 ? Float(sum / Double(samples)) : 0.25
+    }
+
+    /// Runs GCam-style adaptive Night Sight brightness boost, shadow lift, and highlight rolloff on GPU.
+    public func applyNightSightEnhanceGPU(_ image: CIImage, boostStrength: Float = 1.0) -> CIImage? {
+        guard let device,
+              let queue = commandQueue,
+              let pipe = nightSightPipeline,
+              let inTex = makeRGBA16FloatTexture(from: image) else {
+            return nil
+        }
+        let meanLuma = measureMeanLuminance(image)
+        let adaptiveGain: Float
+        let shadowLift: Float
+        if meanLuma < 0.26 {
+            let target = min(Float(0.33), max(meanLuma * 2.5, Float(0.15) + meanLuma * 1.1))
+            adaptiveGain = min(max((target / max(meanLuma, 0.02)) * boostStrength, 1.25), 4.2)
+            shadowLift = min(1.15, 0.55 + (0.26 - meanLuma) * 2.4)
+        } else {
+            adaptiveGain = 1.08
+            shadowLift = 0.28
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: inTex.width, height: inTex.height, mipmapped: false)
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .shared
+        guard let outTex = device.makeTexture(descriptor: desc),
+              let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+        struct NightParams {
+            var gain: Float
+            var shadowLift: Float
+            var highlightRoll: Float
+            var contrast: Float
+        }
+        var params = NightParams(gain: adaptiveGain, shadowLift: shadowLift, highlightRoll: 0.82, contrast: 0.24)
+        enc.setComputePipelineState(pipe)
+        enc.setTexture(inTex, index: 0)
+        enc.setTexture(outTex, index: 1)
+        enc.setBytes(&params, length: MemoryLayout<NightParams>.stride, index: 0)
+        dispatch(encoder: enc, pipeline: pipe, width: inTex.width, height: inTex.height)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { return nil }
+        return CIImage(mtlTexture: outTex, options: [.colorSpace: workingColourSpace])?
+            .transformed(by: CGAffineTransform(translationX: image.extent.minX, y: image.extent.minY))
+            .cropped(to: image.extent)
+    }
+
+    /// Runs guided premultiplied Portrait Bokeh on GPU so foreground hair/shoulders never halo into background.
+    public func applyPremultipliedBokehGPU(_ image: CIImage, personMask: CIImage, radius: Float) -> CIImage? {
+        guard radius >= 0.5,
+              let device,
+              let queue = commandQueue,
+              let pipe = portraitBokehPipeline else {
+            return nil
+        }
+        let bounds = image.extent.integral
+        let w = Int(bounds.width)
+        let h = Int(bounds.height)
+        let maskExt = personMask.extent.integral
+        guard w > 0, h > 0, maskExt.width > 0, maskExt.height > 0,
+              Self.isWithinPixelBudget(width: w, height: h, maximumPixels: OPCameraTuningConfig.MetalProcessing.maximumSkinSmoothingPixels),
+              let inTex = makeRGBA16FloatTexture(from: image, extent: bounds) else {
+            return nil
+        }
+        let sx = bounds.width / maskExt.width
+        let sy = bounds.height / maskExt.height
+        let alignedMask = personMask.transformed(
+            by: CGAffineTransform(
+                a: sx, b: 0, c: 0, d: sy,
+                tx: bounds.minX - maskExt.minX * sx,
+                ty: bounds.minY - maskExt.minY * sy
+            )
+        ).cropped(to: bounds)
+        guard let maskTex = makeRGBA16FloatTexture(from: alignedMask, extent: bounds) else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .shared
+        guard let outTex = device.makeTexture(descriptor: desc),
+              let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+        struct BokehParams {
+            var maxRadius: Float
+            var edgeFeather: Float
+            var refineStrength: Float
+            var reserved: Float
+        }
+        var params = BokehParams(maxRadius: min(radius, 28.0), edgeFeather: 0.18, refineStrength: 0.78, reserved: 0.0)
+        enc.setComputePipelineState(pipe)
+        enc.setTexture(inTex, index: 0)
+        enc.setTexture(maskTex, index: 1)
+        enc.setTexture(outTex, index: 2)
+        enc.setBytes(&params, length: MemoryLayout<BokehParams>.stride, index: 0)
+        dispatch(encoder: enc, pipeline: pipe, width: w, height: h)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { return nil }
+        return CIImage(mtlTexture: outTex, options: [.colorSpace: workingColourSpace])?
+            .transformed(by: CGAffineTransform(translationX: bounds.minX, y: bounds.minY))
+            .cropped(to: bounds)
     }
 
     private func dispatch(encoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, width: Int, height: Int) {

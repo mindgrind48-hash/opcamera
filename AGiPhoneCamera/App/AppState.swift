@@ -266,12 +266,13 @@ public final class AppState: ObservableObject {
             motion.stop()
         }
 
-        // Hardware depth is also required by capture features requesting semantic mattes.
+        // Only enable hardware depth streaming for native Portrait mode.
+        // Turning on hardware depth during Photo/HDR/Night Sight switches physical back lenses
+        // to the virtual `.builtInTripleCamera`, which disables genuine 14-bit Bayer RAW!
+        // StylePortCore (`IGStyles3Bridge`) estimates people/skin mattes on export without needing hardware depth.
         let config = settings.renderConfig
-        let needsSemanticMattes = config.beauty.hasActiveEffect ||
-            (config.style.texturePreset == .softSkin && config.style.textureIntensity > 0.01) ||
-            (settings.autoUnlockStyles3OnSave && !settings.livePhotoEnabled)
-        let needsDepth = !overlayOpen && (selectedMode == .portrait || config.portrait.isEnabled || needsSemanticMattes)
+        let wantsHardwareDepth = (selectedMode == .portrait || config.portrait.isEnabled) && selectedMode != .nightSight
+        let needsDepth = !overlayOpen && wantsHardwareDepth
         camera.setDepthStreamEnabled(needsDepth)
 
         // CPU Histogram YUV scan only runs when Histogram toggle is ON, viewfinder is visible, and pressure is safe
@@ -635,9 +636,10 @@ public final class AppState: ObservableObject {
             // Restore full-resolution still-photo format when exiting Video mode!
             camera.restoreStillPhotoFormat()
         }
-        // Portrait is a native AVFoundation still-capture mode. Do not enable the
-        // software blur flag; it forces a different preview crop and imitates Apple's effect.
-        settings.renderConfig.portrait.isEnabled = false
+        // Keep Portrait enabled when entering Night Sight so Portrait + Night Sight works together.
+        if mode != .portrait && mode != .nightSight {
+            settings.renderConfig.portrait.isEnabled = false
+        }
         switch mode {
         case .portrait:
             break
@@ -645,7 +647,6 @@ public final class AppState: ObservableObject {
             settings.renderConfig.processingMode = .smartHDR
             settings.renderConfig.hdrLevel = .strong
             settings.renderConfig.dynamicRangeLevel = .strong
-            settings.renderConfig.portrait.isEnabled = false
         case .astro:
             settings.renderConfig.processingMode = .smartHDR
             settings.renderConfig.dynamicRangeLevel = .medium
@@ -773,7 +774,50 @@ public final class AppState: ObservableObject {
             }
 
             let selectedHDREngine = config.resolvedHDRCaptureStrategy
-            if selectedHDREngine == .photonRaw && config.hdrLevel != .off && !shouldThrottleBracket {
+            if cap.mode == .nightSight && !shouldThrottleBracket {
+                let isFront = (camera.activePosition == .front)
+                var previousFrontBias: Float? = nil
+                if isFront {
+                    let boostedBias = min(camera.maxExposureBias, max(Float(2.5), camera.exposureBias + 2.0))
+                    previousFrontBias = await camera.setExposureBiasAndWait(boostedBias)
+                }
+                let nightFrames: [AGCapturedFrameData]
+                do {
+                    nightFrames = try await captureEngine.captureNightSightBurst(
+                        preferRAW: !isFront,
+                        supportedDimensions: supportedDims
+                    )
+                } catch {
+                    nightFrames = []
+                    lastCaptureNotice = "Night Sight burst fallback: \(error.localizedDescription)"
+                }
+                if let restoreBias = previousFrontBias {
+                    _ = await camera.setExposureBiasAndWait(restoreBias)
+                }
+                if !nightFrames.isEmpty {
+                    primaryCaptured = nightFrames[nightFrames.count / 2]
+                    if !isFront, let fusedRAW = photonHDREngine.fuseRAWBracket(nightFrames, level: .strong) {
+                        hdrFusedCI = fusedRAW.image
+                        hdrCountLabel = " · Night Sight RAW \(fusedRAW.fusedFrameCount)f"
+                        hdrGroupLabel = "Night Sight RAW (\(fusedRAW.fusedFrameCount) frames)"
+                    } else {
+                        let processedFrames = nightFrames.compactMap {
+                            $0.processedData.flatMap { CIImage(data: $0, options: [.applyOrientationProperty: true]) }
+                        }
+                        if processedFrames.count >= 2 {
+                            var nsOpts = AGHDRFusionOptions(level: .strong)
+                            nsOpts.enableAlignment = true
+                            nsOpts.enableGhostRejection = true
+                            nsOpts.naturalToneMappingStrength = 0.72
+                            if let fused = hdrEngine.fuseFrames(processedFrames, options: nsOpts) {
+                                hdrFusedCI = fused.image
+                                hdrCountLabel = " · Night Sight \(fused.fusedFrameCount)f"
+                                hdrGroupLabel = "Night Sight (\(fused.fusedFrameCount) frames)"
+                            }
+                        }
+                    }
+                }
+            } else if selectedHDREngine == .photonRaw && config.hdrLevel != .off && !shouldThrottleBracket {
                 // RAW burst fusion currently targets the main Photo capture path only.
                 // Portrait depth and Live Photo have separate auxiliary-resource requirements.
                 if !(cap.mode == .photo && !wantsPortrait && !cap.livePhotoEnabled) {
@@ -1021,9 +1065,32 @@ public final class AppState: ObservableObject {
                 isFinalCapture: true
             )
 
-            // Night Sight chroma-first denoise NOW actually runs even when Smart HDR bracket fused first!
+            // Night Sight adaptive brightness gain + shadow lift + chroma denoise + halo-free Portrait bokeh
             if cap.mode == .nightSight {
-                finalCI = renderer.applyChromaDenoiseGPU(finalCI, strength: cap.nightDenoiseStrength) ?? finalCI
+                let nightBoost: Float = (camera.activePosition == .front) ? 1.28 : 1.05
+                finalCI = renderer.applyNightSightEnhanceGPU(finalCI, boostStrength: nightBoost) ?? finalCI
+                finalCI = renderer.applyChromaDenoiseGPU(finalCI, strength: max(cap.nightDenoiseStrength, 0.55)) ?? finalCI
+                if wantsPortrait, let mergedCG = renderer.renderToCGImage(finalCI) {
+                    let mergedRegions = skinEngine.buildSkinRegions(
+                        for: mergedCG,
+                        semanticSkinMatte: nil,
+                        includePersonSegmentation: true,
+                        renderer: renderer
+                    )
+                    if let mergedPersonMask = mergedRegions.personMask ?? personMask {
+                        var nightPortrait = config.portrait
+                        nightPortrait.isEnabled = true
+                        finalCI = AGPortraitEngine(renderer: renderer).apply(
+                            finalCI,
+                            settings: nightPortrait,
+                            depthMap: nil,
+                            normalizedDepthMap: nil,
+                            personMask: mergedPersonMask,
+                            hairMask: hairMask,
+                            skinMask: mergedRegions.skinMask ?? skinMask
+                        )
+                    }
+                }
             }
 
             // Action Pan directional background blur
@@ -1046,7 +1113,7 @@ public final class AppState: ObservableObject {
             let outputFormat: AGCaptureFormat = (captured.formatUsed == .tiff || captured.formatUsed == .jpeg) ? captured.formatUsed : .heif
             // No software Portrait blur stage runs in the current pipeline. Preserve the original
             // depth and Portrait Effects Matte only when no geometry-changing stage misaligns them.
-            let portraitStageDidRun = false
+            let portraitStageDidRun = (cap.mode == .nightSight && wantsPortrait)
             let geometryChanged = (hdrFusedCI != nil) || cropNeedsSoftware || didUpscaleFront
             let embedDepthOnOutput = !portraitStageDidRun && !geometryChanged
             guard let finalCG = renderer.renderToCGImage(finalCI),

@@ -8,7 +8,11 @@ import AVFoundation
 /// - Properly normalizes raw float disparity & supports `PortraitEffectsMatte`, hair, and skin mattes.
 /// - Never invents a fake oval circle blur around your body when real depth/matte data is present.
 public final class AGPortraitEngine: @unchecked Sendable {
-    public init() {}
+    private let renderer: AGMetalRenderer?
+
+    public init(renderer: AGMetalRenderer? = nil) {
+        self.renderer = renderer
+    }
 
     /// OPcamera deliberately keeps Portrait pixels unmodified so Apple Photos can use the
     /// original AVFoundation depth map and Portrait Effects Matte for editable controls.
@@ -152,12 +156,20 @@ public final class AGPortraitEngine: @unchecked Sendable {
                 case .hexagonal: shapeScale = 0.026
                 }
                 let radius = max(1.0, blurStrength * blurStrength * Double(min(extent.width, extent.height)) * shapeScale)
-                let blurredBG = applyEdgeCleanBackgroundBlur(input, personMask: scaledMask, extent: extent, radius: radius, shape: settings.bokehShape)
-                if let blend = CIFilter(name: "CIBlendWithMask") {
-                    blend.setValue(input, forKey: kCIInputImageKey)
-                    blend.setValue(blurredBG, forKey: kCIInputBackgroundImageKey)
-                    blend.setValue(scaledMask, forKey: kCIInputMaskImageKey)
-                    if let out = blend.outputImage { result = out.cropped(to: extent) }
+                if let gpuBokeh = renderer?.applyPremultipliedBokehGPU(
+                    input,
+                    personMask: scaledMask,
+                    radius: Float(min(radius, 28.0))
+                ) {
+                    result = gpuBokeh.cropped(to: extent)
+                } else {
+                    let blurredBG = applyEdgeCleanBackgroundBlur(input, personMask: scaledMask, extent: extent, radius: radius, shape: settings.bokehShape)
+                    if let blend = CIFilter(name: "CIBlendWithMask") {
+                        blend.setValue(input, forKey: kCIInputImageKey)
+                        blend.setValue(blurredBG, forKey: kCIInputBackgroundImageKey)
+                        blend.setValue(scaledMask, forKey: kCIInputMaskImageKey)
+                        if let out = blend.outputImage { result = out.cropped(to: extent) }
+                    }
                 }
             }
         }
