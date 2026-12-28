@@ -19,8 +19,10 @@ on:
         default: false
         type: boolean
 
+# Keep the one-time runner retry in a separate concurrency lane so it cannot
+# cancel the parent workflow while the watchdog is dispatching it.
 concurrency:
-  group: ios-build-${{ github.ref }}
+  group: ios-build-${{ github.ref }}-${{ github.event.inputs.runner_retry || 'normal' }}
   cancel-in-progress: true
 
 permissions:
@@ -364,7 +366,6 @@ jobs:
         run: |
           set -euo pipefail
           echo "GitHub did not allocate macos-26-intel. Dispatching one fresh workflow run on $REF_NAME."
-          # Re-running an individual job while its parent workflow is still active
-          # returns HTTP 403. A workflow_dispatch creates a separate run instead.
-          # runner_retry=true prevents the new run from recursively retrying.
-          gh workflow run ios-build.yml --ref "$REF_NAME" -f runner_retry=true -f create_release=false          echo "Dispatched the one-time retry. The new run will use the required macos-26-intel runner."
+          # Use the REST API directly because this watchdog job does not check out the repository.
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/workflows/ios-build.yml/dispatches" -f "ref=${REF_NAME}" -f "inputs[runner_retry]=true" -f "inputs[create_release]=false"
+          echo "Dispatched the one-time retry. The retry will use macos-26-intel."
