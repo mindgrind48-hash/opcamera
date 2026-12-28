@@ -7,6 +7,19 @@ import Combine
 import VideoToolbox
 import UIKit
 
+// CoreMedia/CoreVideo buffers are reference-counted and retained by these boxes while
+// writerQueue processes them. The boxes cross the @Sendable queue boundary; their
+// contained buffers are only read/appended within that serialized writer operation.
+private final class IGVideoSendablePixelBuffer: @unchecked Sendable {
+    let value: CVPixelBuffer
+    init(_ value: CVPixelBuffer) { self.value = value }
+}
+
+private final class IGVideoSendableSampleBuffer: @unchecked Sendable {
+    let value: CMSampleBuffer
+    init(_ value: CMSampleBuffer) { self.value = value }
+}
+
 public enum IGVideoError: LocalizedError {
     case cannotAddVideoInput
     case cannotAddAudioInput
@@ -491,8 +504,10 @@ public final class AGVideoEngine: ObservableObject {
     /// Appends a raw video frame with lock-protected submission gate, monotonic PTS check,
     /// backpressure drop telemetry, zero-copy matching passthrough, and pre-render attachment propagation.
     public func appendVideoFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, aIn, adaptor, cfg in
+        let sendablePixelBuffer = IGVideoSendablePixelBuffer(pixelBuffer)
+        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self, sendablePixelBuffer] writer, vIn, aIn, adaptor, cfg in
             guard let self else { return }
+            let pixelBuffer = sendablePixelBuffer.value
             if writer.status != .writing {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped unexpectedly.")
                 return
@@ -581,8 +596,10 @@ public final class AGVideoEngine: ObservableObject {
 
     public func appendAudioSample(_ sampleBuffer: CMSampleBuffer) {
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, aIn, adaptor, _ in
+        let sendableSampleBuffer = IGVideoSendableSampleBuffer(sampleBuffer)
+        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self, sendableSampleBuffer] writer, vIn, aIn, adaptor, _ in
             guard let self else { return }
+            let sampleBuffer = sendableSampleBuffer.value
             if writer.status != .writing {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped during audio append.")
                 return
@@ -623,8 +640,10 @@ public final class AGVideoEngine: ObservableObject {
     /// Appends a processed `CIImage` (opt-in baked video effects) using immutable `WriterSessionConfig`,
     /// monotonic PTS checking, drop tracking, and pre-render color/log attachment propagation.
     public func appendVideoCIImage(_ image: CIImage, sourceBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, aIn, adaptor, cfg in
+        let sendableSourceBuffer = IGVideoSendablePixelBuffer(sourceBuffer)
+        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self, sendableSourceBuffer] writer, vIn, aIn, adaptor, cfg in
             guard let self else { return }
+            let sourceBuffer = sendableSourceBuffer.value
             if writer.status != .writing {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped during baked append.")
                 return

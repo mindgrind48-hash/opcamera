@@ -52,8 +52,12 @@ jobs:
 
       - name: Generate project, compile Metal and build unsigned iOS app via iDroid
         id: idroid
-        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
         with:
+          toolchain-tag: toolchain-xcode-27.3
+          toolchain-asset: xcode-27.3-trimmed.tar.zst
+          toolchain-extras-asset: xcode-27.3-metal.tar.zst
+          xcode-version: Xcode 27.3
           command: |
             set -e
             export USER=root LOGNAME=root HOME=/var/root

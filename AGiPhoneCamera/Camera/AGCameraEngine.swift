@@ -1562,7 +1562,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
 extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
     nonisolated public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if output === audioDataOutput {
+        if output is AVCaptureAudioDataOutput {
             // Invoke directly on capture queue via lock-protected registry (zero MainActor audio jitter!)
             callbacks.invokeAudioSample(sampleBuffer)
             return
