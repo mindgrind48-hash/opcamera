@@ -13,6 +13,11 @@ on:
         required: false
         default: "false"
         type: string
+      runner_retry:
+        description: "Internal one-time retry after GitHub fails to allocate the Intel macOS runner"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ios-build-${{ github.ref }}
@@ -294,8 +299,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          # This is intentionally a one-time retry. The rerun of the build job
-          # does not rerun this watchdog job.
+          # A retry dispatch must never recursively dispatch another retry.
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${RUNNER_RETRY}" == "true" ]]; then
+            echo "This is the one-time runner retry; no further retry will be dispatched."
+            echo "should_retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A manually rerun workflow attempt is also not allowed to chain retries.
           if [[ "${GITHUB_RUN_ATTEMPT}" != "1" ]]; then
             echo "This workflow attempt is already a retry; no further retry will be started."
             echo "should_retry=false" >> "$GITHUB_OUTPUT"
@@ -344,12 +355,19 @@ jobs:
                   )
           PY
 
-      - name: Retry the cancelled IPA build job once
+      - name: Dispatch one fresh workflow run after runner-allocation failure
         if: steps.classify.outputs.should_retry == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          JOB_ID: ${{ steps.classify.outputs.job_id }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          echo "Retrying only cancelled pre-run job $JOB_ID"
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB_ID}/rerun"
+          echo "GitHub did not allocate macos-26-intel. Dispatching one fresh workflow run on $REF_NAME."
+          # Re-running an individual job while its parent workflow is still active
+          # returns HTTP 403. A workflow_dispatch creates a separate run instead.
+          # runner_retry=true prevents that new run from recursively retrying.
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/workflows/ios-build.yml/dispatches" \\
+            -f "ref=${REF_NAME}" \\
+            -f "inputs[runner_retry]=true" \\
+            -f "inputs[create_release]=false"
+          echo "Dispatched the one-time retry. The new run will use the required macos-26-intel runner."
