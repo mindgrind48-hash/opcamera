@@ -620,6 +620,7 @@ kernel void agPhotonBayerMerge(
     device const ushort *frame4 [[buffer(4)]],
     texture2d<half, access::write> merged [[texture(0)]],
     constant AGPhotonBayerMergeParams &p [[buffer(5)]],
+    device atomic_uint *ghostRejectionCounter [[buffer(6)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.width || gid.y >= p.height) return;
@@ -650,6 +651,7 @@ kernel void agPhotonBayerMerge(
             float difference = abs(radiance - referenceRadiance);
             float threshold = p.ghostThreshold * max(referenceRadiance, 0.12f);
             if (difference > threshold) {
+                atomic_fetch_add_explicit(ghostRejectionCounter, 1u, memory_order_relaxed);
                 weight *= 0.015f;
             }
         }

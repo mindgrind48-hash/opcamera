@@ -7,7 +7,7 @@ public enum OPCameraTuningConfig {
     public enum PhotonHDR {
         /// Allows common 4,032 × 3,024 "12 MP" frames while keeping a hard upper bound.
         public static let maximumPixelCount = 13_000_000
-        public static let maximumBracketFrames = 5
+        public static let maximumBracketFrames = 3
         public static let maximumExposureNormalization: Float = 16.0
         public static let minimumExposureNormalization: Float = 1.0 / 16.0
         public static let alignmentSearchRadius = 8
@@ -17,7 +17,17 @@ public enum OPCameraTuningConfig {
         public static let alignmentMinimumMargin = 12
         public static let alignmentMarginDivisor = 80
         public static let alignmentMinimumSamples = 24
+        public static let alignmentMaximumMeanAbsoluteError: Float = 0.20
+        public static let alignmentMinimumReferenceVariance: Float = 0.001
+        public static let alignmentMinimumScoreSeparation: Float = 0.001
         public static let ghostThreshold: Float = 0.10
+    }
+
+    public enum MetalProcessing {
+        /// Full-frame intermediate textures are expensive. Larger images use Core Image's
+        /// tiled fallback rather than allocating several full-resolution half-float textures.
+        public static let maximumSkinSmoothingPixels = 2_000_000
+        public static let maximumRGBHDRPixels = 1_500_000
     }
 
     public enum GCamStyleRetouch {

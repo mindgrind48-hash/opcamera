@@ -80,6 +80,14 @@ public final class AGMetalRenderer: @unchecked Sendable {
         }
     }
 
+    public static func isWithinPixelBudget(width: Int, height: Int, maximumPixels: Int) -> Bool {
+        guard width > 0, height > 0, maximumPixels > 0,
+              width <= Int.max / height else {
+            return false
+        }
+        return width * height <= maximumPixels
+    }
+
     /// Thermal-aware preview downscale factor so viewfinder never stalls under heat load.
     public static func thermalPreviewScale(for state: ProcessInfo.ThermalState) -> CGFloat {
         switch state {
@@ -227,9 +235,13 @@ public final class AGMetalRenderer: @unchecked Sendable {
         let width = Int(bounds.width)
         let height = Int(bounds.height)
         let maskBounds = skinMask.extent.integral
-        guard width > 0, height > 0,
-              bounds.width.isFinite, bounds.height.isFinite,
-              maskBounds.width > 0, maskBounds.height > 0 else {
+        guard bounds.width.isFinite, bounds.height.isFinite,
+              maskBounds.width > 0, maskBounds.height > 0,
+              Self.isWithinPixelBudget(
+                width: width,
+                height: height,
+                maximumPixels: OPCameraTuningConfig.MetalProcessing.maximumSkinSmoothingPixels
+              ) else {
             return nil
         }
 
@@ -337,10 +349,15 @@ public final class AGMetalRenderer: @unchecked Sendable {
             return nil
         }
 
+        guard frames.indices.contains(referenceIndex) else { return nil }
         let bounds = frames[referenceIndex].extent.integral
         let w = Int(bounds.width)
         let h = Int(bounds.height)
-        guard w > 0, h > 0,
+        guard Self.isWithinPixelBudget(
+                width: w,
+                height: h,
+                maximumPixels: OPCameraTuningConfig.MetalProcessing.maximumRGBHDRPixels
+              ),
               let refTex = makeRGBA16FloatTexture(from: frames[referenceIndex], extent: bounds) else {
             return nil
         }

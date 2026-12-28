@@ -27,6 +27,13 @@ final class AGCaptureConfigTests: XCTestCase {
         XCTAssertEqual(cfg, decoded)
     }
 
+    func testFullFrameMetalTextureBudgetRejectsOversizedImages() {
+        XCTAssertTrue(AGMetalRenderer.isWithinPixelBudget(width: 1000, height: 1000, maximumPixels: 1_500_000))
+        XCTAssertFalse(AGMetalRenderer.isWithinPixelBudget(width: 4000, height: 3000, maximumPixels: 1_500_000))
+        XCTAssertFalse(AGMetalRenderer.isWithinPixelBudget(width: 0, height: 3000, maximumPixels: 1_500_000))
+        XCTAssertFalse(AGMetalRenderer.isWithinPixelBudget(width: Int.max, height: 2, maximumPixels: Int.max))
+    }
+
     func testThermalScaleDegradesGracefully() {
         XCTAssertEqual(AGMetalRenderer.thermalPreviewScale(for: .nominal), 1.0)
         XCTAssertLessThan(AGMetalRenderer.thermalPreviewScale(for: .serious), AGMetalRenderer.thermalPreviewScale(for: .fair))

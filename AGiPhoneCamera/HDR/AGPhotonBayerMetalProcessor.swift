@@ -60,14 +60,18 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
 
         var translations = [(x: Int32, y: Int32)](repeating: (0, 0), count: frames.count)
         for index in frames.indices where index != referenceIndex {
-            translations[index] = Self.estimateTranslation(
+            guard let estimate = Self.estimateTranslation(
                 reference: buffers[referenceIndex],
                 candidate: buffers[index],
                 referenceScale: exposureScales[referenceIndex],
                 candidateScale: exposureScales[index],
                 blackLevel: calibration.blackLevel,
                 whiteLevel: calibration.whiteLevel
-            )
+            ) else {
+                AGLogger.hdr.warning("Photon Bayer alignment confidence was insufficient; using the RAW-developed fallback.")
+                return nil
+            }
+            translations[index] = estimate
         }
 
         var inputBuffers: [MTLBuffer] = []
@@ -113,6 +117,14 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
             return nil
         }
 
+        guard let ghostCounterBuffer = device.makeBuffer(
+            length: MemoryLayout<UInt32>.stride,
+            options: .storageModeShared
+        ) else {
+            return nil
+        }
+        ghostCounterBuffer.contents().assumingMemoryBound(to: UInt32.self).pointee = 0
+
         var mergeParameters = AGPhotonBayerMergeParameters(
             width: UInt32(width),
             height: UInt32(height),
@@ -147,6 +159,7 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
         }
         mergeEncoder.setTexture(mergedTexture, index: 0)
         mergeEncoder.setBytes(&mergeParameters, length: MemoryLayout<AGPhotonBayerMergeParameters>.stride, index: 5)
+        mergeEncoder.setBuffer(ghostCounterBuffer, offset: 0, index: 6)
         Self.dispatch(mergeEncoder, pipeline: mergePipeline, width: width, height: height)
         mergeEncoder.endEncoding()
 
@@ -204,9 +217,48 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
             image: toneMapped.cropped(to: image.extent),
             fusedFrameCount: frames.count,
             alignedFrames: aligned,
-            ghostRejectedPixelRatio: 0,
+            ghostRejectedPixelRatio: Self.ghostRejectedRatio(
+                rejectedSamples: UInt64(ghostCounterBuffer.contents().assumingMemoryBound(to: UInt32.self).pointee),
+                width: width,
+                height: height,
+                candidateFrameCount: frames.count - 1
+            ),
             usedBayerMosaicMerge: true
         )
+    }
+
+    public static func isConfidentAlignment(
+        bestMeanAbsoluteError: Float,
+        secondBestMeanAbsoluteError: Float,
+        sampleCount: Int,
+        referenceVariance: Float
+    ) -> Bool {
+        guard bestMeanAbsoluteError.isFinite,
+              secondBestMeanAbsoluteError.isFinite,
+              referenceVariance.isFinite,
+              sampleCount >= OPCameraTuningConfig.PhotonHDR.alignmentMinimumSamples,
+              bestMeanAbsoluteError <= OPCameraTuningConfig.PhotonHDR.alignmentMaximumMeanAbsoluteError,
+              referenceVariance >= OPCameraTuningConfig.PhotonHDR.alignmentMinimumReferenceVariance else {
+            return false
+        }
+        let separation = secondBestMeanAbsoluteError - bestMeanAbsoluteError
+        let requiredSeparation = max(
+            OPCameraTuningConfig.PhotonHDR.alignmentMinimumScoreSeparation,
+            bestMeanAbsoluteError * 0.02
+        )
+        return separation.isFinite && separation >= requiredSeparation
+    }
+
+    public static func ghostRejectedRatio(
+        rejectedSamples: UInt64,
+        width: Int,
+        height: Int,
+        candidateFrameCount: Int
+    ) -> Double {
+        guard width > 0, height > 0, candidateFrameCount > 0 else { return 0 }
+        let total = UInt64(width) * UInt64(height) * UInt64(candidateFrameCount)
+        guard total > 0 else { return 0 }
+        return min(1.0, Double(rejectedSamples) / Double(total))
     }
 
     public static func normalizedSample(raw: UInt16, blackLevel: Float, whiteLevel: Float) -> Float {
@@ -253,7 +305,7 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
         candidateScale: Float,
         blackLevel: Float,
         whiteLevel: Float
-    ) -> (x: Int32, y: Int32) {
+    ) -> (x: Int32, y: Int32)? {
         let width = reference.width
         let height = reference.height
         let sampleStride = max(
@@ -264,27 +316,24 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
             OPCameraTuningConfig.PhotonHDR.alignmentMinimumMargin,
             max(width, height) / OPCameraTuningConfig.PhotonHDR.alignmentMarginDivisor
         )
-        guard width > margin * 2, height > margin * 2 else { return (0, 0) }
+        guard width > margin * 2, height > margin * 2 else { return nil }
 
-        // Bind each Data buffer once for the complete search. Calling Data.withUnsafeBytes
-        // for every sampled photosite caused millions of temporary closures on 12MP frames.
         return reference.bytes.withUnsafeBytes { referenceRaw in
             candidate.bytes.withUnsafeBytes { candidateRaw in
                 let refBytes = referenceRaw.bindMemory(to: UInt8.self)
                 let movingBytes = candidateRaw.bindMemory(to: UInt8.self)
 
-                func sample(
-                    _ bytes: UnsafeBufferPointer<UInt8>,
-                    rowBytes: Int,
-                    x: Int,
-                    y: Int
-                ) -> UInt16 {
+                func sample(_ bytes: UnsafeBufferPointer<UInt8>, rowBytes: Int, x: Int, y: Int) -> UInt16 {
                     let offset = y * rowBytes + x * 2
                     return (UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)) & 0x3FFF
                 }
 
                 var best = (x: 0, y: 0)
                 var bestError = Float.greatestFiniteMagnitude
+                var secondBestError = Float.greatestFiniteMagnitude
+                var bestSamples = 0
+                var bestVariance: Float = 0
+
                 for dy in stride(
                     from: -OPCameraTuningConfig.PhotonHDR.alignmentSearchRadius,
                     through: OPCameraTuningConfig.PhotonHDR.alignmentSearchRadius,
@@ -297,15 +346,13 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
                     ) {
                         var error: Float = 0
                         var samples = 0
+                        var refSum: Float = 0
+                        var refSquaredSum: Float = 0
+
                         for y in stride(from: margin, to: height - margin, by: sampleStride) {
                             for x in stride(from: margin, to: width - margin, by: sampleStride) {
                                 guard reference.pattern.colour(atX: x, y: y) == 1 else { continue }
-                                let refRaw = sample(
-                                    refBytes,
-                                    rowBytes: reference.bytesPerRow,
-                                    x: x,
-                                    y: y
-                                )
+                                let refRaw = sample(refBytes, rowBytes: reference.bytesPerRow, x: x, y: y)
                                 let candidateRaw = sample(
                                     movingBytes,
                                     rowBytes: candidate.bytesPerRow,
@@ -326,17 +373,37 @@ public final class AGPhotonBayerMetalProcessor: @unchecked Sendable {
                                     continue
                                 }
                                 error += min(abs(ref - moving), 1.0)
+                                refSum += ref
+                                refSquaredSum += ref * ref
                                 samples += 1
                             }
                         }
-                        if samples >= OPCameraTuningConfig.PhotonHDR.alignmentMinimumSamples {
-                            let score = error / Float(samples)
-                            if score < bestError {
-                                bestError = score
-                                best = (dx, dy)
-                            }
+
+                        guard samples >= OPCameraTuningConfig.PhotonHDR.alignmentMinimumSamples else {
+                            continue
+                        }
+                        let score = error / Float(samples)
+                        let mean = refSum / Float(samples)
+                        let variance = max(0, refSquaredSum / Float(samples) - mean * mean)
+                        if score < bestError {
+                            secondBestError = bestError
+                            bestError = score
+                            best = (dx, dy)
+                            bestSamples = samples
+                            bestVariance = variance
+                        } else if score < secondBestError {
+                            secondBestError = score
                         }
                     }
+                }
+
+                guard Self.isConfidentAlignment(
+                    bestMeanAbsoluteError: bestError,
+                    secondBestMeanAbsoluteError: secondBestError,
+                    sampleCount: bestSamples,
+                    referenceVariance: bestVariance
+                ) else {
+                    return nil
                 }
                 return (Int32(best.x), Int32(best.y))
             }

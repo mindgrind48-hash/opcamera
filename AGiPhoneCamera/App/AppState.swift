@@ -730,8 +730,20 @@ public final class AppState: ObservableObject {
             var hdrCountLabel = ""
             var hdrGroupLabel: String?
 
+            let pressureLevel = camera.systemPressureLevel
+            let thermalState = ProcessInfo.processInfo.thermalState
+            let shouldThrottleBracket =
+                pressureLevel == .serious || pressureLevel == .critical || pressureLevel == .shutdown ||
+                thermalState == .serious || thermalState == .critical
+            if shouldThrottleBracket &&
+                (config.resolvedHDRCaptureStrategy == .photonRaw || config.resolvedHDRCaptureStrategy == .opcamera) &&
+                config.hdrLevel != .off {
+                lastCaptureNotice = "Multi-frame HDR skipped because the camera or device is under thermal pressure. Captured a single frame."
+                showToast(lastCaptureNotice ?? "Thermal pressure: using a single-frame capture.")
+            }
+
             let selectedHDREngine = config.resolvedHDRCaptureStrategy
-            if selectedHDREngine == .photonRaw && config.hdrLevel != .off {
+            if selectedHDREngine == .photonRaw && config.hdrLevel != .off && !shouldThrottleBracket {
                 // RAW burst fusion currently targets the main Photo capture path only.
                 // Portrait depth and Live Photo have separate auxiliary-resource requirements.
                 if !(cap.mode == .photo && !wantsPortrait && !cap.livePhotoEnabled) {
@@ -790,7 +802,7 @@ public final class AppState: ObservableObject {
                         }
                     }
                 }
-            } else if selectedHDREngine == .opcamera && config.hdrLevel != .off && !cap.format.isRAW && !wantsPortrait && !cap.livePhotoEnabled {
+            } else if selectedHDREngine == .opcamera && config.hdrLevel != .off && !shouldThrottleBracket && !cap.format.isRAW && !wantsPortrait && !cap.livePhotoEnabled {
                 // Existing OPcamera processed-frame HDR path, retained as a separate choice.
                 // Limit 48MP brackets to 24MP to avoid multi-frame memory spikes.
                 let bracketRes: AGResolutionPreference = (cap.resolution == .max48MP) ? .balanced24MP : cap.resolution

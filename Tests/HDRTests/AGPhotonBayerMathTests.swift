@@ -79,6 +79,56 @@ final class AGPhotonBayerMathTests: XCTestCase {
         XCTAssertNil(AGPhotonBayerMetalProcessor.clampedExposureScale(1, referenceExposure: .infinity))
     }
 
+    func testAlignmentRequiresTextureSamplesAndAnUnambiguousBestScore() {
+        XCTAssertTrue(AGPhotonBayerMetalProcessor.isConfidentAlignment(
+            bestMeanAbsoluteError: 0.04,
+            secondBestMeanAbsoluteError: 0.08,
+            sampleCount: 128,
+            referenceVariance: 0.025
+        ))
+        XCTAssertFalse(AGPhotonBayerMetalProcessor.isConfidentAlignment(
+            bestMeanAbsoluteError: 0.01,
+            secondBestMeanAbsoluteError: 0.0102,
+            sampleCount: 128,
+            referenceVariance: 0.025
+        ), "Ambiguous shifts must not be accepted.")
+        XCTAssertFalse(AGPhotonBayerMetalProcessor.isConfidentAlignment(
+            bestMeanAbsoluteError: 0.01,
+            secondBestMeanAbsoluteError: 0.08,
+            sampleCount: 128,
+            referenceVariance: 0.0001
+        ), "Textureless regions must not be treated as a confident alignment.")
+        XCTAssertFalse(AGPhotonBayerMetalProcessor.isConfidentAlignment(
+            bestMeanAbsoluteError: 0.35,
+            secondBestMeanAbsoluteError: 0.50,
+            sampleCount: 128,
+            referenceVariance: 0.025
+        ))
+    }
+
+    func testGhostRejectedRatioUsesCandidatePixelDenominator() {
+        XCTAssertEqual(
+            AGPhotonBayerMetalProcessor.ghostRejectedRatio(
+                rejectedSamples: 25,
+                width: 10,
+                height: 10,
+                candidateFrameCount: 2
+            ),
+            0.125,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            AGPhotonBayerMetalProcessor.ghostRejectedRatio(
+                rejectedSamples: 100,
+                width: 10,
+                height: 10,
+                candidateFrameCount: 1
+            ),
+            0,
+            accuracy: 0.0001
+        )
+    }
+
     func testRawBracketPlannerKeepsZeroEVCentreAndCapsFrameCount() throws {
         let offsets = try AGCaptureEngine.validatedExposureBracketOffsets(
             frameCount: 9,
