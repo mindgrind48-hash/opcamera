@@ -42,7 +42,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: OPcamera
-        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam
         INFOPLIST_FILE: AGiPhoneCamera/App/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -118,7 +118,7 @@ targets:
       - target: OPcamera
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.opcamera.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.igcam.tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OPcamera.app/OPcamera"
         BUNDLE_LOADER: "$(TEST_HOST)"
